@@ -38,7 +38,28 @@ jobs:
           ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.GPG_SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.GPG_SIGNING_PASSWORD }}
 
+      - name: get package version
+        id: version
+        working-directory: lib/stash-java
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' build.gradle.kts)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Package version: $VERSION"
+
+      - name: check if version exists on maven central
+        id: check
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if curl -sf "https://repo1.maven.org/maven2/io/github/umputun/stash-client/$VERSION/stash-client-$VERSION.pom" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Version $VERSION already exists on Maven Central, skipping publish"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Version $VERSION not found on Maven Central, will publish"
+          fi
+
       - name: publish to maven central
+        if: steps.check.outputs.exists == 'false'
         working-directory: lib/stash-java
         run: ./gradlew publishAndReleaseToMavenCentral --no-configuration-cache
         env:
