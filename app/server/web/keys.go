@@ -6,9 +6,7 @@ import (
 	"html/template"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	log "github.com/go-pkgz/lgr"
 
@@ -22,62 +20,19 @@ const formValueTrue = "true"
 
 // handleKeyList renders the keys table partial (for HTMX).
 func (h *Handler) handleKeyList(w http.ResponseWriter, r *http.Request) {
-	params := h.getListParams(w, r)
+	h.renderKeyList(w, r, h.parseListState(r))
+}
 
-	keys, err := h.Store.List(r.Context(), params.secretsFilter)
+func (h *Handler) renderKeyList(w http.ResponseWriter, r *http.Request, state listState) {
+	data, clamped, err := h.buildListData(r, state)
 	if err != nil {
 		log.Printf("[ERROR] failed to list keys: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	username := h.getCurrentUser(r)
-	filteredKeys := h.filterKeysByPermission(username, keys)
-
-	// check URL query first, then form values (for POST requests with hx-include)
-	search := r.URL.Query().Get("search")
-	if search == "" {
-		search = r.FormValue("search")
-	}
-	filteredKeys = h.filterBySearch(filteredKeys, search)
-	h.sortByMode(filteredKeys, params.sortMode)
-
-	// pagination - check query then form value
-	totalKeys := len(filteredKeys)
-	page := 1
-	if p := r.URL.Query().Get("page"); p != "" {
-		if parsed, parseErr := strconv.Atoi(p); parseErr == nil && parsed > 0 {
-			page = parsed
-		}
-	} else if p := r.FormValue("page"); p != "" {
-		if parsed, parseErr := strconv.Atoi(p); parseErr == nil && parsed > 0 {
-			page = parsed
-		}
-	}
-	pr := h.paginate(filteredKeys, page, h.PageSize)
-
-	data := templateData{
-		Keys:     pr.keys,
-		Search:   search,
-		Theme:    h.getTheme(r),
-		ViewMode: params.viewMode,
-		SortMode: params.sortMode,
-		BaseURL:  h.BaseURL,
-		CanWrite: h.Auth.UserCanWrite(username),
-		Username: username,
-		paginationData: paginationData{
-			Page:       pr.page,
-			TotalPages: pr.totalPages,
-			TotalKeys:  totalKeys,
-			HasPrev:    pr.hasPrev,
-			HasNext:    pr.hasNext,
-		},
-		secretsData: secretsData{
-			SecretsFilter:  params.secretsFilter,
-			SecretsEnabled: h.Store.SecretsEnabled(),
-		},
-	}
-
+	data.OOB = true
+	w.Header().Set("HX-Replace-Url", clamped.canonicalURL(h.BaseURL, data.SecretsEnabled))
 	if err := h.tmpl.ExecuteTemplate(w, "keys-table", data); err != nil {
 		log.Printf("[ERROR] failed to execute template: %v", err)
 	}
@@ -137,7 +92,6 @@ func (h *Handler) handleKeyView(w http.ResponseWriter, r *http.Request) {
 	h.logAudit(r, key, enum.AuditActionRead, enum.AuditResultSuccess, &valueSize)
 
 	displayValue, isBinary := h.valueForDisplay(value)
-	modalWidth, textareaHeight := h.calculateModalDimensions(displayValue)
 
 	// generate highlighted HTML if not binary
 	var highlightedVal template.HTML
@@ -154,8 +108,6 @@ func (h *Handler) handleKeyView(w http.ResponseWriter, r *http.Request) {
 		ZKEncrypted:    stash.IsZKEncrypted(value),
 		Theme:          h.getTheme(r),
 		BaseURL:        h.BaseURL,
-		ModalWidth:     modalWidth,
-		TextareaHeight: textareaHeight,
 		CanWrite:       h.Auth.CheckUserPermission(username, key, true),
 		Username:       username,
 		historyData:    historyData{GitEnabled: h.Git != nil},
@@ -206,20 +158,17 @@ func (h *Handler) handleKeyEdit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	displayValue, isBinary := h.valueForDisplay(value)
-	modalWidth, textareaHeight := h.calculateModalDimensions(displayValue)
 	data := templateData{
-		Key:            key,
-		Value:          displayValue,
-		Format:         format,
-		Formats:        h.Validator.SupportedFormats(),
-		IsBinary:       isBinary,
-		Theme:          h.getTheme(r),
-		BaseURL:        h.BaseURL,
-		ModalWidth:     modalWidth,
-		TextareaHeight: textareaHeight,
-		CanWrite:       true,
-		Username:       username,
-		conflictData:   conflictData{UpdatedAt: updatedAt},
+		Key:          key,
+		Value:        displayValue,
+		Format:       format,
+		Formats:      h.Validator.SupportedFormats(),
+		IsBinary:     isBinary,
+		Theme:        h.getTheme(r),
+		BaseURL:      h.BaseURL,
+		CanWrite:     true,
+		Username:     username,
+		conflictData: conflictData{UpdatedAt: updatedAt},
 	}
 
 	if err := h.tmpl.ExecuteTemplate(w, "form", data); err != nil {
@@ -347,12 +296,10 @@ func (h *Handler) handleKeyUpdate(w http.ResponseWriter, r *http.Request) {
 	// check write permission
 	username := h.getCurrentUser(r)
 	if !h.Auth.CheckUserPermission(username, key, true) {
-		modalWidth, textareaHeight := h.calculateModalDimensions(valueStr)
 		h.renderFormError(w, templateData{
 			Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(),
 			IsBinary: isBinary, IsNew: false, Error: "Access denied: you don't have write permission for this key",
-			BaseURL: h.BaseURL, ModalWidth: modalWidth, TextareaHeight: textareaHeight,
-			CanWrite: false, Username: username,
+			BaseURL: h.BaseURL, CanWrite: false, Username: username,
 		})
 		return
 	}
@@ -391,13 +338,11 @@ func (h *Handler) handleKeyUpdate(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrSecretsNotConfigured) {
-			modalWidth, textareaHeight := h.calculateModalDimensions(valueStr)
 			h.renderFormError(w, templateData{
 				Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(),
 				IsBinary: isBinary, IsNew: false,
 				Error:   "Secrets not configured: keys with 'secrets' in path require --secrets.key",
-				BaseURL: h.BaseURL, ModalWidth: modalWidth, TextareaHeight: textareaHeight,
-				CanWrite: true, Username: username,
+				BaseURL: h.BaseURL, CanWrite: true, Username: username,
 			})
 			return
 		}
@@ -523,7 +468,6 @@ func (h *Handler) handleKeyRevision(w http.ResponseWriter, r *http.Request) {
 	}
 
 	displayValue, isBinary := h.valueForDisplay(value)
-	modalWidth, textareaHeight := h.calculateModalDimensions(displayValue)
 
 	var highlightedVal template.HTML
 	if !isBinary {
@@ -538,8 +482,6 @@ func (h *Handler) handleKeyRevision(w http.ResponseWriter, r *http.Request) {
 		IsBinary:       isBinary,
 		Theme:          h.getTheme(r),
 		BaseURL:        h.BaseURL,
-		ModalWidth:     modalWidth,
-		TextareaHeight: textareaHeight,
 		CanWrite:       h.Auth.CheckUserPermission(username, key, true),
 		Username:       username,
 		historyData:    historyData{GitEnabled: true, RevHash: rev},
@@ -604,44 +546,6 @@ func (h *Handler) handleKeyRestore(w http.ResponseWriter, r *http.Request) {
 	h.handleKeyList(w, r) // return updated keys table
 }
 
-// calculateModalDimensions estimates modal width and textarea height based on content.
-// returns width and textarea height in pixels.
-func (h *Handler) calculateModalDimensions(value string) (width, textareaHeight int) {
-	const minWidth, maxWidth = 600, 1200
-	const charWidth = 8        // approximate width in pixels for monospace 13px font
-	const padding = 100        // approximate padding, margins, and scrollbar
-	const lineHeight = 20      // approximate line height in pixels
-	const minLines = 4         // minimum 4 lines for textarea/value display
-	const maxLines = 18        // maximum lines before scrolling (fits within 400px max-height)
-	const textareaPadding = 24 // textarea padding (12px top + 12px bottom)
-
-	// find longest line and count lines
-	lines := strings.Split(value, "\n")
-	maxLen := 0
-	for _, line := range lines {
-		if runeLen := utf8.RuneCountInString(line); runeLen > maxLen {
-			maxLen = runeLen
-		}
-	}
-	lineCount := len(lines)
-
-	// calculate width with constraints
-	width = maxLen*charWidth + padding
-	width = max(width, minWidth)
-	width = min(width, maxWidth)
-
-	// calculate textarea height based on line count (min 4, max 18 lines)
-	if lineCount < minLines {
-		lineCount = minLines
-	}
-	if lineCount > maxLines {
-		lineCount = maxLines
-	}
-	textareaHeight = lineCount*lineHeight + textareaPadding
-
-	return width, textareaHeight
-}
-
 // validationErrorParams holds parameters for rendering a validation error form.
 type validationErrorParams struct {
 	Key       string
@@ -658,22 +562,19 @@ type validationErrorParams struct {
 func (h *Handler) renderValidationError(w http.ResponseWriter, p validationErrorParams) {
 	w.Header().Set("HX-Retarget", "#modal-content")
 	w.Header().Set("HX-Reswap", "innerHTML")
-	modalWidth, textareaHeight := h.calculateModalDimensions(p.Value)
 	data := templateData{
-		Key:            p.Key,
-		Value:          p.Value,
-		Format:         p.Format,
-		Formats:        h.Validator.SupportedFormats(),
-		IsBinary:       p.IsBinary,
-		IsNew:          false,
-		Error:          p.Error,
-		CanForce:       true,
-		BaseURL:        h.BaseURL,
-		ModalWidth:     modalWidth,
-		TextareaHeight: textareaHeight,
-		CanWrite:       true,
-		Username:       p.Username,
-		conflictData:   conflictData{UpdatedAt: p.UpdatedAt},
+		Key:          p.Key,
+		Value:        p.Value,
+		Format:       p.Format,
+		Formats:      h.Validator.SupportedFormats(),
+		IsBinary:     p.IsBinary,
+		IsNew:        false,
+		Error:        p.Error,
+		CanForce:     true,
+		BaseURL:      h.BaseURL,
+		CanWrite:     true,
+		Username:     p.Username,
+		conflictData: conflictData{UpdatedAt: p.UpdatedAt},
 	}
 	if err := h.tmpl.ExecuteTemplate(w, "form", data); err != nil {
 		log.Printf("[ERROR] failed to execute template: %v", err)
@@ -714,19 +615,16 @@ func (h *Handler) renderConflictError(w http.ResponseWriter, p conflictErrorPara
 	serverDisplayValue, _ := h.valueForDisplay(p.ConflictErr.Info.CurrentValue)
 	w.Header().Set("HX-Retarget", "#modal-content")
 	w.Header().Set("HX-Reswap", "innerHTML")
-	modalWidth, textareaHeight := h.calculateModalDimensions(p.Value)
 	data := templateData{
-		Key:            p.Key,
-		Value:          p.Value,
-		Format:         p.Format,
-		Formats:        h.Validator.SupportedFormats(),
-		IsBinary:       p.IsBinary,
-		IsNew:          false,
-		BaseURL:        h.BaseURL,
-		ModalWidth:     modalWidth,
-		TextareaHeight: textareaHeight,
-		CanWrite:       true,
-		Username:       p.Username,
+		Key:      p.Key,
+		Value:    p.Value,
+		Format:   p.Format,
+		Formats:  h.Validator.SupportedFormats(),
+		IsBinary: p.IsBinary,
+		IsNew:    false,
+		BaseURL:  h.BaseURL,
+		CanWrite: true,
+		Username: p.Username,
 		conflictData: conflictData{
 			Conflict:        true,
 			ServerValue:     serverDisplayValue,

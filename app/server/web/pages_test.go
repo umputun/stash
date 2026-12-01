@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -248,4 +249,123 @@ func TestHandler_HandleSecretsFilterToggle(t *testing.T) {
 			assert.Equal(t, tc.expected, filterCookie.Value)
 		})
 	}
+}
+
+func TestHandler_HandleIndex_UniqueControlsNoDuplicateOOB(t *testing.T) {
+	st := &mocks.KVStoreMock{
+		ListFunc: func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) {
+			return []store.KeyInfo{{Key: "app/a", Size: 10, Format: "json"}}, nil
+		},
+		SecretsEnabledFunc: func() bool { return true },
+	}
+	h := newTestHandlerWithStore(t, st)
+
+	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.handleIndex(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.NotContains(t, body, "hx-swap-oob")
+	for _, id := range []string{
+		`id="search-input"`, `id="secrets-filter-group"`, `id="filter-all"`,
+		`id="cards-sort-control"`, `id="sort-select"`, `id="sort-dir-btn"`,
+		`id="list-filter"`, `id="list-sort"`, `id="list-dir"`,
+		`id="current-page"`, `id="pagination"`, `id="key-count"`,
+	} {
+		assert.Equal(t, 1, strings.Count(body, id), id)
+	}
+}
+
+func TestHandler_ExplicitPreferencePersistenceAndReadOnlyGET(t *testing.T) {
+	st := &mocks.KVStoreMock{
+		ListFunc: func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) {
+			return []store.KeyInfo{
+				{Key: "app/small", Size: 5, Format: "text"},
+				{Key: "secrets/big", Size: 50, Format: "json", Secret: true},
+			}, nil
+		},
+		SecretsEnabledFunc: func() bool { return true },
+	}
+	h := newTestHandlerWithStore(t, st)
+
+	t.Run("explicit POST /web/secrets-filter overrides stale cookie for bare index", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/web/secrets-filter?filter=all", http.NoBody)
+		req.AddCookie(&http.Cookie{Name: "secrets_filter", Value: "secretsonly"})
+		rec := httptest.NewRecorder()
+		h.handleSecretsFilterToggle(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var filterCookie *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == "secrets_filter" {
+				filterCookie = c
+				break
+			}
+		}
+		require.NotNil(t, filterCookie)
+		assert.Equal(t, "all", filterCookie.Value)
+
+		indexReq := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+		indexReq.AddCookie(filterCookie)
+		indexRec := httptest.NewRecorder()
+		h.handleIndex(indexRec, indexReq)
+		require.Equal(t, http.StatusOK, indexRec.Code)
+		assert.Contains(t, indexRec.Body.String(), `id="list-filter" name="filter" value="all"`)
+	})
+
+	t.Run("explicit POST /web/sort from query and form persists sort_mode for bare index", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/web/sort?sort=size&dir=asc", http.NoBody)
+		req.AddCookie(&http.Cookie{Name: "sort_mode", Value: "updated"})
+		rec := httptest.NewRecorder()
+		h.handleSortToggle(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Header().Get("HX-Replace-Url"), "sort=size")
+		assert.Contains(t, rec.Header().Get("HX-Replace-Url"), "dir=asc")
+		var sortCookie *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == "sort_mode" {
+				sortCookie = c
+				break
+			}
+		}
+		require.NotNil(t, sortCookie)
+		assert.Equal(t, "size", sortCookie.Value)
+
+		indexReq := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+		indexReq.AddCookie(sortCookie)
+		indexRec := httptest.NewRecorder()
+		h.handleIndex(indexRec, indexReq)
+		require.Equal(t, http.StatusOK, indexRec.Code)
+		assert.Contains(t, indexRec.Body.String(), `id="list-sort" name="sort" value="size"`)
+
+		formReq := httptest.NewRequest(http.MethodPost, "/web/sort", strings.NewReader("sort=key&filter=all"))
+		formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		formRec := httptest.NewRecorder()
+		h.handleSortToggle(formRec, formReq)
+		require.Equal(t, http.StatusOK, formRec.Code)
+		assert.Contains(t, formRec.Header().Get("HX-Replace-Url"), "sort=key")
+		assert.Contains(t, formRec.Header().Get("HX-Replace-Url"), "dir=asc")
+		var formCookie *http.Cookie
+		for _, c := range formRec.Result().Cookies() {
+			if c.Name == "sort_mode" {
+				formCookie = c
+				break
+			}
+		}
+		require.NotNil(t, formCookie)
+		assert.Equal(t, "key", formCookie.Value)
+	})
+
+	t.Run("search and pagination GET with older state never overwrites newer cookies", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/web/keys?search=app&sort=key&dir=asc&filter=keysonly&page=2", http.NoBody)
+		req.AddCookie(&http.Cookie{Name: "sort_mode", Value: "size"})
+		req.AddCookie(&http.Cookie{Name: "secrets_filter", Value: "secretsonly"})
+		rec := httptest.NewRecorder()
+		h.handleKeyList(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Empty(t, rec.Result().Cookies(), "GET /web/keys must not mutate preference cookies")
+	})
 }

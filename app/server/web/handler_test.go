@@ -147,7 +147,7 @@ func TestHandler_SortByMode(t *testing.T) {
 			{KeyInfo: store.KeyInfo{Key: "a", UpdatedAt: now}},
 			{KeyInfo: store.KeyInfo{Key: "c", UpdatedAt: now.Add(-1 * time.Hour)}},
 		}
-		h.sortByMode(keys, enum.SortModeUpdated)
+		h.sortKeys(keys, enum.SortModeUpdated, h.defaultSortDir(enum.SortModeUpdated))
 		assert.Equal(t, "a", keys[0].Key)
 		assert.Equal(t, "c", keys[1].Key)
 		assert.Equal(t, "b", keys[2].Key)
@@ -159,7 +159,7 @@ func TestHandler_SortByMode(t *testing.T) {
 			{KeyInfo: store.KeyInfo{Key: "alpha"}},
 			{KeyInfo: store.KeyInfo{Key: "Beta"}},
 		}
-		h.sortByMode(keys, enum.SortModeKey)
+		h.sortKeys(keys, enum.SortModeKey, h.defaultSortDir(enum.SortModeKey))
 		assert.Equal(t, "alpha", keys[0].Key)
 		assert.Equal(t, "Beta", keys[1].Key)
 		assert.Equal(t, "Zulu", keys[2].Key)
@@ -171,7 +171,7 @@ func TestHandler_SortByMode(t *testing.T) {
 			{KeyInfo: store.KeyInfo{Key: "large", Size: 1000}},
 			{KeyInfo: store.KeyInfo{Key: "medium", Size: 100}},
 		}
-		h.sortByMode(keys, enum.SortModeSize)
+		h.sortKeys(keys, enum.SortModeSize, h.defaultSortDir(enum.SortModeSize))
 		assert.Equal(t, "large", keys[0].Key)
 		assert.Equal(t, "medium", keys[1].Key)
 		assert.Equal(t, "small", keys[2].Key)
@@ -183,7 +183,7 @@ func TestHandler_SortByMode(t *testing.T) {
 			{KeyInfo: store.KeyInfo{Key: "new", CreatedAt: now}},
 			{KeyInfo: store.KeyInfo{Key: "mid", CreatedAt: now.Add(-1 * time.Hour)}},
 		}
-		h.sortByMode(keys, enum.SortModeCreated)
+		h.sortKeys(keys, enum.SortModeCreated, h.defaultSortDir(enum.SortModeCreated))
 		assert.Equal(t, "new", keys[0].Key)
 		assert.Equal(t, "mid", keys[1].Key)
 		assert.Equal(t, "old", keys[2].Key)
@@ -372,49 +372,6 @@ func TestHandler_FilterKeysByPermission(t *testing.T) {
 	})
 }
 
-func TestHandler_CalculateModalDimensions(t *testing.T) {
-	h := newTestHandler(t)
-
-	tests := []struct {
-		name          string
-		value         string
-		wantWidth     int
-		wantHeight    int
-		wantWidthMin  int
-		wantWidthMax  int
-		wantHeightMin int
-		wantHeightMax int
-	}{
-		{name: "empty", value: "", wantWidth: 600, wantHeight: 104},
-		{name: "short", value: "hello", wantWidth: 600, wantHeight: 104},
-		{name: "60 chars", value: "123456789012345678901234567890123456789012345678901234567890", wantWidth: 600, wantHeight: 104},
-		{name: "max width", value: string(make([]byte, 200)), wantWidth: 1200, wantHeight: 104},
-		{name: "few lines", value: "line1\nline2", wantWidth: 600, wantHeight: 104},
-		{name: "10 lines", value: "1\n2\n3\n4\n5\n6\n7\n8\n9\n10", wantWidth: 600, wantHeight: 224},
-		{name: "max height", value: "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20", wantWidth: 600, wantHeight: 384},
-		{name: "cyrillic runes", value: "привет мир", wantWidth: 600, wantHeight: 104},
-		{name: "japanese runes", value: "こんにちは世界", wantWidthMin: 600, wantWidthMax: 700, wantHeightMin: 104, wantHeightMax: 104},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			width, height := h.calculateModalDimensions(tc.value)
-			if tc.wantWidthMin > 0 {
-				assert.GreaterOrEqual(t, width, tc.wantWidthMin, "width should be >= min")
-				assert.LessOrEqual(t, width, tc.wantWidthMax, "width should be <= max")
-			} else {
-				assert.Equal(t, tc.wantWidth, width, "width mismatch")
-			}
-			if tc.wantHeightMin > 0 {
-				assert.GreaterOrEqual(t, height, tc.wantHeightMin, "height should be >= min")
-				assert.LessOrEqual(t, height, tc.wantHeightMax, "height should be <= max")
-			} else {
-				assert.Equal(t, tc.wantHeight, height, "height mismatch")
-			}
-		})
-	}
-}
-
 func TestHandler_GetCurrentUser(t *testing.T) {
 	auth := &mocks.AuthProviderMock{
 		GetSessionUserFunc: func(_ context.Context, token string) (string, bool) {
@@ -598,4 +555,51 @@ func newTestHandlerWithGit(t *testing.T, gitSvc GitService) *Handler {
 	h, err := New(Deps{Store: st, Auth: auth, Validator: defaultValidatorMock(), Git: gitSvc}, Config{})
 	require.NoError(t, err)
 	return h
+}
+
+func TestHandler_SortKeys_DirectionAndTieBreaker(t *testing.T) {
+	h := newTestHandler(t)
+	now := time.Now()
+	base := []keyWithPermission{
+		{KeyInfo: store.KeyInfo{Key: "beta", Size: 100, CreatedAt: now, UpdatedAt: now}},
+		{KeyInfo: store.KeyInfo{Key: "Alpha", Size: 100, CreatedAt: now, UpdatedAt: now}},
+		{KeyInfo: store.KeyInfo{Key: "alpha", Size: 50, CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour)}},
+		{KeyInfo: store.KeyInfo{Key: "gamma", Size: 200, CreatedAt: now.Add(time.Hour), UpdatedAt: now.Add(time.Hour)}},
+	}
+
+	t.Run("key asc case-insensitive with exact tie-breaker", func(t *testing.T) {
+		keys := append([]keyWithPermission(nil), base...)
+		h.sortKeys(keys, enum.SortModeKey, sortDirAsc)
+		assert.Equal(t, []string{"Alpha", "alpha", "beta", "gamma"}, []string{keys[0].Key, keys[1].Key, keys[2].Key, keys[3].Key})
+	})
+
+	t.Run("key desc reverses order with deterministic tie-breaker", func(t *testing.T) {
+		keys := append([]keyWithPermission(nil), base...)
+		h.sortKeys(keys, enum.SortModeKey, sortDirDesc)
+		assert.Equal(t, []string{"gamma", "beta", "Alpha", "alpha"}, []string{keys[0].Key, keys[1].Key, keys[2].Key, keys[3].Key})
+	})
+
+	t.Run("size desc breaks ties by full key", func(t *testing.T) {
+		keys := append([]keyWithPermission(nil), base...)
+		h.sortKeys(keys, enum.SortModeSize, sortDirDesc)
+		assert.Equal(t, []string{"gamma", "Alpha", "beta", "alpha"}, []string{keys[0].Key, keys[1].Key, keys[2].Key, keys[3].Key})
+	})
+
+	t.Run("size asc smallest first with tie-breaker", func(t *testing.T) {
+		keys := append([]keyWithPermission(nil), base...)
+		h.sortKeys(keys, enum.SortModeSize, sortDirAsc)
+		assert.Equal(t, []string{"alpha", "Alpha", "beta", "gamma"}, []string{keys[0].Key, keys[1].Key, keys[2].Key, keys[3].Key})
+	})
+
+	t.Run("updated asc oldest first with tie-breaker", func(t *testing.T) {
+		keys := append([]keyWithPermission(nil), base...)
+		h.sortKeys(keys, enum.SortModeUpdated, sortDirAsc)
+		assert.Equal(t, []string{"alpha", "Alpha", "beta", "gamma"}, []string{keys[0].Key, keys[1].Key, keys[2].Key, keys[3].Key})
+	})
+
+	t.Run("created asc oldest first with tie-breaker", func(t *testing.T) {
+		keys := append([]keyWithPermission(nil), base...)
+		h.sortKeys(keys, enum.SortModeCreated, sortDirAsc)
+		assert.Equal(t, []string{"alpha", "Alpha", "beta", "gamma"}, []string{keys[0].Key, keys[1].Key, keys[2].Key, keys[3].Key})
+	})
 }

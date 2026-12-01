@@ -1,21 +1,23 @@
 {{define "revision"}}
 <div class="modal-header">
-    <h2>Revision: {{.Key}}</h2>
+    <h2 id="drawer-title">Revision: {{.Key}}</h2>
     <div class="modal-header-right">
         <span class="revision-badge">{{.RevHash}}</span>
         {{if and .Format (ne .Format "text")}}<span class="format-badge">{{.Format}}</span>{{end}}
-        <button class="modal-close" onclick="hideModal('main-modal')">&times;</button>
+        <button type="button" class="modal-close" aria-label="Close" onclick="hideModal('main-modal')">&times;</button>
     </div>
 </div>
 <div class="modal-body">
     <div class="form-group">
         <label>Key</label>
-        <div class="value-display">{{.Key}}</div>
+        <div class="value-display value-key"><span class="key-prefix">{{keyPrefix .Key}}</span><span class="key-leaf">{{keyLeaf .Key}}</span></div>
     </div>
-    <div class="form-group">
-        <label>Value at revision {{.RevHash}}</label>
+    <div class="form-group form-group-grow">
+        <div class="value-label-row">
+            <label>Value at revision {{.RevHash}}</label>
+            {{if .IsBinary}}<span class="binary-indicator">Base64 encoded</span>{{end}}
+        </div>
         {{if .IsBinary}}
-        <span class="binary-indicator">Base64 encoded</span>
         <div class="value-display value-content">{{.Value}}</div>
         {{else}}
         <div class="value-display value-content highlighted-code">{{.HighlightedVal}}</div>
@@ -23,22 +25,19 @@
     </div>
 </div>
 <div class="modal-footer">
-    <button class="btn btn-secondary modal-footer-left"
+    <button type="button" class="btn btn-secondary modal-footer-left"
             hx-get="{{.BaseURL}}/web/keys/history/{{.Key | urlEncode}}"
             hx-target="#modal-content"
-            hx-swap="innerHTML"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Back to History</button>
-    <button class="btn btn-secondary" onclick="hideModal('main-modal')">Close</button>
+            hx-swap="innerHTML"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Back to History</button>
+    <button type="button" class="btn btn-secondary" onclick="hideModal('main-modal')">Close</button>
     {{if .CanWrite}}
-    <button class="btn btn-primary"
+    <button type="button" class="btn btn-primary"
             hx-post="{{.BaseURL}}/web/keys/restore/{{.Key | urlEncode}}"
             hx-vals='{"rev": "{{.RevHash}}"}'
             hx-target="#keys-table"
             hx-swap="innerHTML"
+            hx-include="#search-input, #list-filter, #list-sort, #list-dir, #current-page"
             data-close-modal>Restore This Version</button>
     {{end}}
 </div>
-<style>
-    #main-modal .modal { --modal-width: {{.ModalWidth}}px; }
-    #main-modal .value-content { min-height: {{.TextareaHeight}}px; }
-</style>
 {{end}}
