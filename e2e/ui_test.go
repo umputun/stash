@@ -484,7 +484,7 @@ func TestUI_BusyRecoveryKeyboardFocusAndWriteOverlap(t *testing.T) {
 		require.NoError(t, page.UnrouteAll())
 	})
 
-	t.Run("failed explicit transition clears busy state", func(t *testing.T) {
+	t.Run("failed explicit transition clears busy state and resets cards sort select", func(t *testing.T) {
 		aborted := make(chan struct{})
 		var once sync.Once
 		require.NoError(t, page.Route("**/web/sort*", func(route playwright.Route) {
@@ -505,6 +505,32 @@ func TestUI_BusyRecoveryKeyboardFocusAndWriteOverlap(t *testing.T) {
 			return e1 == nil && e2 == nil && busy == "" && !dis
 		}, 5*time.Second, 100*time.Millisecond)
 		require.NoError(t, page.UnrouteAll())
+
+		require.NoError(t, page.Locator("#view-mode-btn").Click())
+		waitVisible(t, page.Locator("#cards-sort-control"))
+		cardsAborted := make(chan struct{})
+		var cardsOnce sync.Once
+		require.NoError(t, page.Route("**/web/sort*", func(route playwright.Route) {
+			cardsOnce.Do(func() { close(cardsAborted) })
+			_ = route.Abort("failed")
+		}))
+
+		_, selectErr := page.Locator("#sort-select").SelectOption(playwright.SelectOptionValues{Values: playwright.StringSlice("key")})
+		require.NoError(t, selectErr)
+		select {
+		case <-cardsAborted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("failed cards sort route was not hit")
+		}
+		assert.Eventually(t, func() bool {
+			busy, e1 := page.Locator("#keys-table").GetAttribute("aria-busy")
+			val, e2 := page.Locator("#sort-select").InputValue()
+			applied, e3 := page.Locator("#list-sort").InputValue()
+			return e1 == nil && e2 == nil && e3 == nil && busy == "" && val == "size" && applied == "size"
+		}, 5*time.Second, 100*time.Millisecond)
+		require.NoError(t, page.UnrouteAll())
+		require.NoError(t, page.Locator("#view-mode-btn").Click())
+		waitVisible(t, page.Locator("table.keys-table"))
 	})
 
 	t.Run("write swap during held sort clears busy and allows next sort", func(t *testing.T) {
@@ -587,6 +613,80 @@ func TestUI_BusyRecoveryKeyboardFocusAndWriteOverlap(t *testing.T) {
 		rows, err := page.Locator("table.keys-table tbody td.key-cell .key-text").AllTextContents()
 		require.NoError(t, err)
 		assert.Equal(t, []string{kLarge, kSmall}, rows)
+	})
+
+	t.Run("sort finishing before delete keeps new sort and removes deleted row", func(t *testing.T) {
+		kDrop2 := prefix + "drop2"
+		createKey(t, page, kDrop2, "to-be-deleted-late")
+		waitVisible(t, page.Locator(fmt.Sprintf(`tr:has-text(%q)`, kDrop2)))
+
+		var (
+			delOnce     sync.Once
+			sortOnce    sync.Once
+			delStarted  = make(chan struct{})
+			releaseDel  = make(chan struct{})
+			sortStarted = make(chan struct{})
+			releaseSort = make(chan struct{})
+			delHit      bool
+			sortHit     bool
+		)
+		unlockDel := func() { delOnce.Do(func() { close(releaseDel) }) }
+		unlockSort := func() { sortOnce.Do(func() { close(releaseSort) }) }
+		defer unlockDel()
+		defer unlockSort()
+
+		require.NoError(t, page.Route("**/web/keys/*", func(route playwright.Route) {
+			if route.Request().Method() == "DELETE" && !delHit {
+				delHit = true
+				close(delStarted)
+				<-releaseDel
+			}
+			_ = route.Continue()
+		}))
+		require.NoError(t, page.Route("**/web/sort*", func(route playwright.Route) {
+			if !sortHit {
+				sortHit = true
+				close(sortStarted)
+				<-releaseSort
+			}
+			_ = route.Continue()
+		}))
+
+		row := page.Locator(fmt.Sprintf(`tr:has-text(%q)`, kDrop2))
+		require.NoError(t, row.Locator(".btn-danger").Click())
+		waitVisible(t, page.Locator("#confirm-modal.active"))
+		require.NoError(t, page.Locator("#confirm-delete-btn").Click())
+		select {
+		case <-delStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("delete request did not start")
+		}
+
+		require.NoError(t, page.Keyboard().Press("Escape"))
+		waitHidden(t, page.Locator("#confirm-modal.active"))
+
+		waitVisible(t, page.Locator("#sort-col-key"))
+		require.NoError(t, page.Locator("#sort-col-key").Click())
+		select {
+		case <-sortStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("sort request did not start")
+		}
+
+		unlockSort()
+		assert.Eventually(t, func() bool {
+			return strings.Contains(page.URL(), "sort=key") && strings.Contains(page.URL(), "dir=asc")
+		}, 5*time.Second, 100*time.Millisecond)
+
+		unlockDel()
+		waitHidden(t, row)
+		assert.Eventually(t, func() bool {
+			rows, e := page.Locator("table.keys-table tbody td.key-cell .key-text").AllTextContents()
+			return e == nil && len(rows) == 2 && rows[0] == kSmall && rows[1] == kLarge
+		}, 5*time.Second, 100*time.Millisecond)
+		assert.Contains(t, page.URL(), "sort=key")
+		assert.Contains(t, page.URL(), "dir=asc")
+		require.NoError(t, page.UnrouteAll())
 	})
 }
 

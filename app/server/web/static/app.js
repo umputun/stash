@@ -147,6 +147,8 @@ const EXPLICIT_LIST_CONTROLS = '#secrets-filter-group button, #cards-sort-contro
 
 let activeExplicitXhr = null;
 let pendingSearch = false;
+let pendingListRefresh = false;
+let prefPostGen = 0;
 let lastBusyFocusId = null;
 
 function abortSearch() {
@@ -195,8 +197,30 @@ function setListBusy(busy) {
     }
 }
 
+function refreshCurrentList() {
+    const search = document.getElementById('search-input');
+    if (!search) return;
+    const endpoint = search.getAttribute('hx-get');
+    if (!endpoint) return;
+    const params = new URLSearchParams();
+    if (search.value) params.set('search', search.value);
+    ['list-filter', 'list-sort', 'list-dir', 'current-page'].forEach(function(id) {
+        const el = document.getElementById(id);
+        if (el && el.name && el.value) params.set(el.name, el.value);
+    });
+    const qs = params.toString();
+    htmx.ajax('GET', qs ? endpoint + '?' + qs : endpoint, { target: '#keys-table', swap: 'innerHTML' });
+}
+
 function flushPendingSearch() {
-    if (activeExplicitXhr || !pendingSearch) return;
+    if (activeExplicitXhr) return;
+    if (pendingListRefresh) {
+        pendingListRefresh = false;
+        pendingSearch = false;
+        refreshCurrentList();
+        return;
+    }
+    if (!pendingSearch) return;
     pendingSearch = false;
     const search = document.getElementById('search-input');
     if (search) {
@@ -206,6 +230,9 @@ function flushPendingSearch() {
 
 function clearActiveExplicit(xhr) {
     if (!xhr || xhr !== activeExplicitXhr) return;
+    if (xhr._listKind === 'prefPost' && xhr.status >= 200 && xhr.status < 300) {
+        prefPostGen++;
+    }
     activeExplicitXhr = null;
     setListBusy(false);
     queueMicrotask(flushPendingSearch);
@@ -247,6 +274,7 @@ document.body.addEventListener('htmx:beforeRequest', function(evt) {
     abortSearch();
     pendingSearch = false;
     evt.detail.xhr._listKind = 'mutation';
+    evt.detail.xhr._prefPostGen = prefPostGen;
     if (activeExplicitXhr && activeExplicitXhr._listKind === 'explicitRead') {
         const prev = activeExplicitXhr;
         activeExplicitXhr = null;
@@ -255,12 +283,19 @@ document.body.addEventListener('htmx:beforeRequest', function(evt) {
     }
 });
 
-// retire an overlapping explicit read before a mutation swap detaches its source element
+// retire an overlapping explicit read before a mutation swap detaches its source element,
+// and skip stale mutation swaps when a newer preference POST already changed list state
 document.body.addEventListener('htmx:beforeSwap', function(evt) {
     const target = evt.detail.target;
     if (!target || target.id !== 'keys-table' || !evt.detail.shouldSwap) return;
     const xhr = evt.detail.xhr;
     if (!xhr || xhr._listKind !== 'mutation') return;
+    if (xhr._prefPostGen !== prefPostGen) {
+        evt.detail.shouldSwap = false;
+        pendingListRefresh = true;
+        queueMicrotask(flushPendingSearch);
+        return;
+    }
     if (activeExplicitXhr && activeExplicitXhr._listKind === 'explicitRead') {
         const prev = activeExplicitXhr;
         activeExplicitXhr = null;
@@ -273,6 +308,13 @@ document.body.addEventListener('htmx:beforeSwap', function(evt) {
 document.body.addEventListener('htmx:afterRequest', function(evt) {
     const xhr = evt.detail.xhr;
     clearActiveExplicit(xhr);
+
+    if (!evt.detail.successful && evt.detail.elt && evt.detail.elt.id === 'sort-select') {
+        const listSort = document.getElementById('list-sort');
+        if (listSort) {
+            evt.detail.elt.value = listSort.value;
+        }
+    }
 
     // validation and conflicts return 200 with an updated form
     if (evt.detail.successful) {
