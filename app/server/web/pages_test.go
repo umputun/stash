@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -247,5 +248,31 @@ func TestHandler_HandleSecretsFilterToggle(t *testing.T) {
 			require.NotNil(t, filterCookie, "secrets_filter cookie should be set")
 			assert.Equal(t, tc.expected, filterCookie.Value)
 		})
+	}
+}
+
+func TestHandler_HandleIndex_UniqueControlsNoDuplicateOOB(t *testing.T) {
+	st := &mocks.KVStoreMock{
+		ListFunc: func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) {
+			return []store.KeyInfo{{Key: "app/a", Size: 10, Format: "json"}}, nil
+		},
+		SecretsEnabledFunc: func() bool { return true },
+	}
+	h := newTestHandlerWithStore(t, st)
+
+	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.handleIndex(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.NotContains(t, body, "hx-swap-oob")
+	for _, id := range []string{
+		`id="search-input"`, `id="secrets-filter-group"`, `id="filter-all"`,
+		`id="cards-sort-control"`, `id="sort-select"`, `id="sort-dir-btn"`,
+		`id="list-filter"`, `id="list-sort"`, `id="list-dir"`,
+		`id="current-page"`, `id="pagination"`, `id="key-count"`,
+	} {
+		assert.Equal(t, 1, strings.Count(body, id), id)
 	}
 }

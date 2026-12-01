@@ -1,7 +1,7 @@
 {{define "history"}}
 <div class="modal-header">
-    <h2>History: {{.Key}}</h2>
-    <button class="modal-close" onclick="hideModal('main-modal')">&times;</button>
+    <h2 id="drawer-title">History: {{.Key}}</h2>
+    <button type="button" class="modal-close" aria-label="Close" onclick="hideModal('main-modal')">&times;</button>
 </div>
 <div class="modal-body">
     {{if .History}}
@@ -23,17 +23,18 @@
             hx-target="#modal-content"
             hx-swap="innerHTML"
             hx-trigger="click target:td:not(.history-actions)">
-            <td>{{.Timestamp | formatTime}}</td>
+            <td class="date-cell">{{.Timestamp | formatTime}}</td>
             <td>{{.Author}}</td>
             <td>{{.Operation}}</td>
-            <td>{{.Format}}</td>
+            <td><span class="format-badge">{{if .Format}}{{.Format}}{{else}}text{{end}}</span></td>
             <td class="history-actions">
                 {{if $.CanWrite}}
-                <button class="btn btn-small btn-primary"
+                <button type="button" class="btn btn-small btn-primary"
                         hx-post="{{$.BaseURL}}/web/keys/restore/{{$.Key | urlEncode}}"
                         hx-vals='{"rev": "{{.Hash}}"}'
                         hx-target="#keys-table"
                         hx-swap="innerHTML"
+                        hx-include="#search-input, #list-filter, #list-sort, #list-dir, #current-page"
                         data-close-modal>Restore</button>
                 {{end}}
             </td>
@@ -47,10 +48,10 @@
     {{end}}
 </div>
 <div class="modal-footer">
-    <button class="btn btn-secondary" onclick="hideModal('main-modal')">Close</button>
-    <button class="btn btn-secondary"
+    <button type="button" class="btn btn-secondary modal-footer-left"
             hx-get="{{.BaseURL}}/web/keys/view/{{.Key | urlEncode}}"
             hx-target="#modal-content"
             hx-swap="innerHTML">Back to View</button>
+    <button type="button" class="btn btn-secondary" onclick="hideModal('main-modal')">Close</button>
 </div>
 {{end}}

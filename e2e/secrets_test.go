@@ -5,12 +5,15 @@ package e2e
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/playwright-community/playwright-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -292,27 +295,25 @@ func TestSecrets_FilterToggle(t *testing.T) {
 	// wait for key to appear in table (positive confirmation HTMX swap completed)
 	waitVisible(t, page.Locator(fmt.Sprintf(`td.key-cell:has-text(%q)`, secretKeyName)))
 
-	// verify both keys are visible (All filter - default)
-	filterButton := page.Locator(".filter-button")
-	waitVisible(t, filterButton)
-	filterLabel := page.Locator("#filter-label")
-	labelText, err := filterLabel.TextContent()
+	filterAll := page.Locator("#filter-all")
+	filterSecrets := page.Locator("#filter-secrets")
+	filterKeys := page.Locator("#filter-keys")
+	waitVisible(t, filterAll)
+	pressed, err := filterAll.GetAttribute("aria-pressed")
 	require.NoError(t, err)
-	assert.Equal(t, "All", labelText, "default filter should be All")
+	assert.Equal(t, "true", pressed, "default filter should be All")
 
 	regularCell := page.Locator(fmt.Sprintf(`td.key-cell:has-text(%q)`, regularKeyName))
 	secretCell := page.Locator(fmt.Sprintf(`td.key-cell:has-text(%q)`, secretKeyName))
 	waitVisible(t, regularCell)
 	waitVisible(t, secretCell)
 
-	// click filter to switch to "Secrets" mode
-	require.NoError(t, filterButton.Click())
+	require.NoError(t, filterSecrets.Click())
 	assert.Eventually(t, func() bool {
-		text, e := filterLabel.TextContent()
-		return e == nil && text == "Secrets"
+		p, e := page.Locator("#filter-secrets").GetAttribute("aria-pressed")
+		return e == nil && p == "true"
 	}, 5*time.Second, 100*time.Millisecond, "filter should switch to Secrets")
 
-	// verify only secret key is visible
 	secretVisible, err := secretCell.IsVisible()
 	require.NoError(t, err)
 	assert.True(t, secretVisible, "secret key should be visible in Secrets filter")
@@ -321,14 +322,12 @@ func TestSecrets_FilterToggle(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, regularVisible, "regular key should NOT be visible in Secrets filter")
 
-	// click filter to switch to "Keys" mode
-	require.NoError(t, filterButton.Click())
+	require.NoError(t, filterKeys.Click())
 	assert.Eventually(t, func() bool {
-		text, e := filterLabel.TextContent()
-		return e == nil && text == "Keys"
+		p, e := page.Locator("#filter-keys").GetAttribute("aria-pressed")
+		return e == nil && p == "true"
 	}, 5*time.Second, 100*time.Millisecond, "filter should switch to Keys")
 
-	// verify only regular key is visible
 	regularVisible, err = regularCell.IsVisible()
 	require.NoError(t, err)
 	assert.True(t, regularVisible, "regular key should be visible in Keys filter")
@@ -337,14 +336,12 @@ func TestSecrets_FilterToggle(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, secretVisible, "secret key should NOT be visible in Keys filter")
 
-	// click filter to switch back to "All" mode
-	require.NoError(t, filterButton.Click())
+	require.NoError(t, filterAll.Click())
 	assert.Eventually(t, func() bool {
-		text, e := filterLabel.TextContent()
-		return e == nil && text == "All"
+		p, e := page.Locator("#filter-all").GetAttribute("aria-pressed")
+		return e == nil && p == "true"
 	}, 5*time.Second, 100*time.Millisecond, "filter should switch back to All")
 
-	// verify both keys are visible again
 	waitVisible(t, regularCell)
 	waitVisible(t, secretCell)
 
@@ -358,6 +355,115 @@ func TestSecrets_FilterToggle(t *testing.T) {
 		waitHidden(t, confirmModal)
 		waitHidden(t, row)
 	}
+}
+
+func TestSecrets_HeldFilterBusyBeforeSort(t *testing.T) {
+	cleanup := startSecretsServer(t)
+	defer cleanup()
+
+	page := newPage(t)
+	_, err := page.Goto(secretsBaseURL + "/login")
+	require.NoError(t, err)
+
+	require.NoError(t, page.Locator("#username").Fill("admin"))
+	require.NoError(t, page.Locator("#password").Fill("testpass"))
+	require.NoError(t, page.Locator(`button[type="submit"]`).Click())
+	waitVisible(t, page.Locator(`h1:has-text("Stash")`))
+
+	createEntry := func(key, value string) {
+		require.NoError(t, page.Locator(`button:has-text("New Key")`).Click())
+		modal := page.Locator("#main-modal.active")
+		waitVisible(t, modal)
+		require.NoError(t, page.Locator(`input[name="key"]`).Fill(key))
+		require.NoError(t, page.Locator(`textarea[name="value"]`).Fill(value))
+		require.NoError(t, page.Locator(`#modal-content button[type="submit"]`).Click())
+		waitHidden(t, modal)
+	}
+
+	regularKey := "e2e-filter-sort/regular"
+	smallSecret := "secrets/e2e-filter-sort/small"
+	largeSecret := "secrets/e2e-filter-sort/large"
+	createEntry(regularKey, "plain-regular-value-should-not-appear")
+	createEntry(smallSecret, "tiny")
+	createEntry(largeSecret, "much-larger-secret-payload-for-size-sort")
+
+	var (
+		mu             sync.Mutex
+		secretsStarted = make(chan struct{})
+		releaseSecrets = make(chan struct{})
+		secretsDone    = make(chan struct{})
+		secretsHit     bool
+	)
+	require.NoError(t, page.Route("**/web/keys*", func(route playwright.Route) {
+		parsed, parseErr := url.Parse(route.Request().URL())
+		if parseErr == nil && parsed.Query().Get("filter") == "secretsonly" {
+			mu.Lock()
+			first := !secretsHit
+			if first {
+				secretsHit = true
+			}
+			mu.Unlock()
+			if first {
+				close(secretsStarted)
+				<-releaseSecrets
+				_ = route.Continue()
+				close(secretsDone)
+				return
+			}
+		}
+		_ = route.Continue()
+	}))
+
+	require.NoError(t, page.Locator("#filter-secrets").Click())
+	select {
+	case <-secretsStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("secrets filter request did not start")
+	}
+
+	busyAttr, err := page.Locator("#keys-table").GetAttribute("aria-busy")
+	require.NoError(t, err)
+	assert.Equal(t, "true", busyAttr)
+	sizeDisabled, err := page.Locator("#sort-col-size").IsDisabled()
+	require.NoError(t, err)
+	assert.True(t, sizeDisabled, "Size sort button should be disabled while Secrets filter is in flight")
+	allDisabled, err := page.Locator("#filter-all").IsDisabled()
+	require.NoError(t, err)
+	assert.True(t, allDisabled, "other filter buttons should be disabled while Secrets filter is in flight")
+	searchDisabled, err := page.Locator("#search-input").IsDisabled()
+	require.NoError(t, err)
+	assert.False(t, searchDisabled, "search input should stay enabled while Secrets filter is in flight")
+
+	close(releaseSecrets)
+	select {
+	case <-secretsDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("secrets filter route did not finish")
+	}
+
+	assert.Eventually(t, func() bool {
+		p, e1 := page.Locator("#filter-secrets").GetAttribute("aria-pressed")
+		dis, e2 := page.Locator("#sort-col-size").IsDisabled()
+		return e1 == nil && e2 == nil && p == "true" && !dis
+	}, 5*time.Second, 100*time.Millisecond)
+
+	require.NoError(t, page.Locator("#sort-col-size").Click())
+	assert.Eventually(t, func() bool {
+		return strings.Contains(page.URL(), "filter=secretsonly") &&
+			strings.Contains(page.URL(), "sort=size") &&
+			strings.Contains(page.URL(), "dir=desc")
+	}, 5*time.Second, 100*time.Millisecond)
+
+	pressed, err := page.Locator("#filter-secrets").GetAttribute("aria-pressed")
+	require.NoError(t, err)
+	assert.Equal(t, "true", pressed)
+	sortAttr, err := page.Locator("th.col-key-size").GetAttribute("aria-sort")
+	require.NoError(t, err)
+	assert.Equal(t, "descending", sortAttr)
+	rows, err := page.Locator("table.keys-table tbody td.key-cell .key-text").AllTextContents()
+	require.NoError(t, err)
+	assert.Equal(t, []string{largeSecret, smallSecret}, rows)
+	require.NoError(t, page.UnrouteAll())
 }
 
 func TestSecrets_ScopedSecretsAccess(t *testing.T) {

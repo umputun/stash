@@ -11,37 +11,34 @@
     <script src="{{.BaseURL}}/static/htmx.min.js"></script>
     <script>window.BASE_URL = "{{.BaseURL}}";</script>
 </head>
-<body>
-    <div class="container">
+<body hx-history="false">
+    <div id="app-shell" class="app-shell">
         {{template "content" .}}
     </div>
 
-    <!-- Main modal for view/edit/create -->
-    <div id="main-modal" class="modal-backdrop">
-        <div class="modal">
-            <div id="modal-content">
-                <!-- Content loaded via HTMX -->
-            </div>
+    <div id="main-modal" class="modal-backdrop drawer-backdrop" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+        <div class="modal drawer">
+            <div id="modal-content" class="drawer-content"></div>
         </div>
     </div>
 
-    <!-- Confirm delete modal -->
-    <div id="confirm-modal" class="modal-backdrop">
-        <div class="modal">
+    <div id="confirm-modal" class="modal-backdrop confirm-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+        <div class="modal confirm-modal">
             <div class="modal-header">
-                <h2>Confirm Delete</h2>
-                <button class="modal-close" onclick="hideModal('confirm-modal')">&times;</button>
+                <h2 id="confirm-title">Confirm Delete</h2>
+                <button type="button" class="modal-close" aria-label="Close" onclick="hideModal('confirm-modal')">&times;</button>
             </div>
             <div class="modal-body confirm-dialog">
                 <p>Are you sure you want to delete this key?</p>
                 <p class="key-name" id="confirm-key"></p>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="hideModal('confirm-modal')">Cancel</button>
-                <button id="confirm-delete-btn" class="btn btn-danger"
+                <button type="button" class="btn btn-secondary" onclick="hideModal('confirm-modal')">Cancel</button>
+                <button id="confirm-delete-btn" type="button" class="btn btn-danger-filled"
                         hx-delete=""
                         hx-target="#keys-table"
                         hx-swap="innerHTML"
+                        hx-include="#search-input, #list-filter, #list-sort, #list-dir, #current-page"
                         data-close-modal>Delete</button>
             </div>
         </div>

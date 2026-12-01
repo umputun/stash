@@ -1279,3 +1279,99 @@ func TestHandler_AuditLogging(t *testing.T) {
 		assert.Empty(t, capturedEntries, "no audit entries when audit logger is nil")
 	})
 }
+
+func TestHandler_ListStateQueryAndCanonicalURL(t *testing.T) {
+	now := time.Now()
+	allKeys := []store.KeyInfo{
+		{Key: "app/zeta", Size: 10, Format: "json", CreatedAt: now, UpdatedAt: now},
+		{Key: "app/alpha", Size: 50, Format: "yaml", CreatedAt: now.Add(time.Minute), UpdatedAt: now.Add(time.Minute)},
+		{Key: "secrets/token", Size: 30, Format: "text", Secret: true, CreatedAt: now.Add(2 * time.Minute), UpdatedAt: now.Add(2 * time.Minute)},
+	}
+	var gotFilter enum.SecretsFilter
+	st := &mocks.KVStoreMock{
+		ListFunc: func(_ context.Context, filter enum.SecretsFilter) ([]store.KeyInfo, error) {
+			gotFilter = filter
+			var res []store.KeyInfo
+			for _, k := range allKeys {
+				if filter == enum.SecretsFilterSecretsOnly && !k.Secret {
+					continue
+				}
+				if filter == enum.SecretsFilterKeysOnly && k.Secret {
+					continue
+				}
+				res = append(res, k)
+			}
+			return res, nil
+		},
+		DeleteFunc: func(_ context.Context, key string) error {
+			var kept []store.KeyInfo
+			for _, k := range allKeys {
+				if k.Key != key {
+					kept = append(kept, k)
+				}
+			}
+			allKeys = kept
+			return nil
+		},
+		GetWithFormatFunc:  func(context.Context, string) ([]byte, string, error) { return nil, "", store.ErrNotFound },
+		SecretsEnabledFunc: func() bool { return true },
+	}
+	auth := &mocks.AuthProviderMock{
+		EnabledFunc:             func() bool { return false },
+		GetSessionUserFunc:      func(_ context.Context, token string) (string, bool) { return "", false },
+		FilterUserKeysFunc:      func(username string, keys []string) []string { return keys },
+		CheckUserPermissionFunc: func(username, key string, write bool) bool { return true },
+		UserCanWriteFunc:        func(username string) bool { return true },
+		IsAdminFunc:             func(username string) bool { return false },
+	}
+	h, err := New(Deps{Store: st, Auth: auth, Validator: defaultValidatorMock()}, Config{BaseURL: "/stash", PageSize: 2})
+	require.NoError(t, err)
+
+	t.Run("explicit query filter=all and sort override cookies", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/web/keys?sort=key&dir=desc&filter=all&search=app", http.NoBody)
+		req.AddCookie(&http.Cookie{Name: "secrets_filter", Value: "secretsonly"})
+		req.AddCookie(&http.Cookie{Name: "sort_mode", Value: "updated"})
+		rec := httptest.NewRecorder()
+		h.handleKeyList(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, enum.SecretsFilterAll, gotFilter)
+		assert.Equal(t, "/stash/?dir=desc&filter=all&search=app&sort=key", rec.Header().Get("HX-Replace-Url"))
+		body := rec.Body.String()
+		assert.Contains(t, body, `aria-sort="descending"`)
+		assert.Less(t, strings.Index(body, "zeta"), strings.Index(body, "alpha"))
+	})
+
+	t.Run("deleting final row on page 2 clamps rendered and canonical page", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/web/keys/secrets/token?sort=key&dir=asc&filter=all&page=2", http.NoBody)
+		req.SetPathValue("key", "secrets/token")
+		rec := httptest.NewRecorder()
+		h.handleKeyDelete(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "/stash/?dir=asc&filter=all&sort=key", rec.Header().Get("HX-Replace-Url"))
+		body := rec.Body.String()
+		assert.Contains(t, body, `name="page" value="1"`)
+		assert.Contains(t, body, "2 keys")
+	})
+
+	t.Run("validation error retarget keeps list URL untouched", func(t *testing.T) {
+		val := &mocks.ValidatorMock{
+			IsValidFormatFunc:    func(format string) bool { return true },
+			SupportedFormatsFunc: func() []string { return []string{"text", "json"} },
+			ValidateFunc:         func(format string, value []byte) error { return errors.New("invalid json") },
+		}
+		hVal, valErr := New(Deps{Store: st, Auth: auth, Validator: val}, Config{BaseURL: "/stash"})
+		require.NoError(t, valErr)
+
+		form := url.Values{"key": {"app/bad"}, "value": {"{bad"}, "format": {"json"}}
+		req := httptest.NewRequest(http.MethodPost, "/web/keys", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		hVal.handleKeyCreate(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "#modal-content", rec.Header().Get("HX-Retarget"))
+		assert.Empty(t, rec.Header().Get("HX-Replace-Url"))
+	})
+}

@@ -11,20 +11,23 @@
     <script>window.BASE_URL = "{{.BaseURL}}";</script>
 </head>
 <body>
-    <div class="container">
-        <div class="audit-header">
-            <h1>
-                <svg class="audit-icon" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="currentColor" d="M12 21q-3.45 0-6.012-2.287T3.05 13H5.1q.35 2.6 2.313 4.3T12 19q2.925 0 4.963-2.037T19 12t-2.037-4.962T12 5q-1.725 0-3.225.8T6.25 8H9v2H3V4h2v2.35q1.275-1.6 3.113-2.475T12 3q1.875 0 3.513.713t2.85 1.924t1.925 2.85T21 12t-.712 3.513t-1.925 2.85t-2.85 1.925T12 21m2.8-4.8L11 12.4V7h2v4.6l3.2 3.2z"/></svg>
-                Audit Log
-            </h1>
-            <div class="header-actions">
-                <a href="{{.BaseURL}}/" class="btn-icon" title="Back to keys">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                        <path d="M19 12H5M12 19l-7-7 7-7"/>
-                    </svg>
-                </a>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="topbar-left">
+                <div class="brand">
+                    <span class="brand-mark" aria-hidden="true">
+                        <svg class="logo-icon" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="currentColor" d="M7 12.25h10v-2H7zm0-3.5h10v-2H7zM3 21V3h18v18zm2-2h14v-3h-3q-.75.95-1.787 1.475T12 18t-2.212-.525T8 16H5zm7-3q.95 0 1.725-.55T14.8 14H19V5H5v9h4.2q.3.9 1.075 1.45T12 16m-7 3h14z"/></svg>
+                    </span>
+                    <span>Stash</span>
+                </div>
+                <nav class="topbar-nav" aria-label="Primary">
+                    <a href="{{.BaseURL}}/" class="nav-link" title="Back to keys">Keys</a>
+                    <a href="{{.BaseURL}}/audit" class="nav-link active" aria-current="page">Audit Log</a>
+                </nav>
+            </div>
+            <div class="topbar-right">
                 <form hx-post="{{.BaseURL}}/web/theme" hx-swap="none">
-                    <button type="submit" class="btn-icon" title="Toggle theme">
+                    <button type="submit" class="btn-icon" title="Toggle theme" aria-label="Toggle theme">
                         {{if eq .Theme.String "dark"}}
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
                         {{else}}
@@ -34,18 +37,23 @@
                 </form>
                 {{if .AuthEnabled}}
                 <form method="POST" action="{{.BaseURL}}/logout">
-                    <button type="submit" class="btn-icon" title="Logout">
+                    <button type="submit" class="btn-icon" title="Logout" aria-label="Logout">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
                     </button>
                 </form>
                 {{end}}
             </div>
         </div>
+    </header>
 
+    <main class="container">
+        <div class="audit-header">
+            <h1>Audit Log</h1>
+        </div>
         <div class="filter-panel">
             <button class="filter-toggle" type="button" onclick="toggleFilters()" aria-expanded="true">
                 <span>Filters</span>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
                     <path d="M6 9l6 6 6-6"/>
                 </svg>
             </button>
@@ -109,12 +117,12 @@
             <span id="entry-count">{{if eq .Total 0}}no entries{{else}}{{.Total}} {{if eq .Total 1}}entry{{else}}entries{{end}}{{end}}</span>
             <span id="pagination" class="pagination">
                 {{if gt .TotalPages 1}}
-                <button class="btn-page{{if not .HasPrev}} disabled{{end}}"
+                <button type="button" class="btn-page{{if not .HasPrev}} disabled{{end}}"
                         {{if .HasPrev}}hx-get="{{.BaseURL}}/web/audit?page={{sub .Page 1}}&key={{urlEncode .Key}}&actor={{urlEncode .Actor}}&action={{.Action}}&result={{.Result}}&actor_type={{.ActorType}}&from={{.From}}&to={{.To}}"
                         hx-target="#audit-table"
                         hx-swap="innerHTML"{{end}}>&#8249;</button>
                 <span class="page-info">{{.Page}} / {{.TotalPages}}</span>
-                <button class="btn-page{{if not .HasNext}} disabled{{end}}"
+                <button type="button" class="btn-page{{if not .HasNext}} disabled{{end}}"
                         {{if .HasNext}}hx-get="{{.BaseURL}}/web/audit?page={{add .Page 1}}&key={{urlEncode .Key}}&actor={{urlEncode .Actor}}&action={{.Action}}&result={{.Result}}&actor_type={{.ActorType}}&from={{.From}}&to={{.To}}"
                         hx-target="#audit-table"
                         hx-swap="innerHTML"{{end}}>&#8250;</button>
@@ -127,7 +135,7 @@
                 {{template "audit-table" .}}
             </div>
         </div>
-    </div>
+    </main>
 
     <script>
         function toggleFilters() {

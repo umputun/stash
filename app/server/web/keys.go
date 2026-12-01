@@ -22,62 +22,19 @@ const formValueTrue = "true"
 
 // handleKeyList renders the keys table partial (for HTMX).
 func (h *Handler) handleKeyList(w http.ResponseWriter, r *http.Request) {
-	params := h.getListParams(w, r)
+	h.renderKeyList(w, r, h.parseListState(r))
+}
 
-	keys, err := h.Store.List(r.Context(), params.secretsFilter)
+func (h *Handler) renderKeyList(w http.ResponseWriter, r *http.Request, state listState) {
+	data, clamped, err := h.buildListData(r, state)
 	if err != nil {
 		log.Printf("[ERROR] failed to list keys: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	username := h.getCurrentUser(r)
-	filteredKeys := h.filterKeysByPermission(username, keys)
-
-	// check URL query first, then form values (for POST requests with hx-include)
-	search := r.URL.Query().Get("search")
-	if search == "" {
-		search = r.FormValue("search")
-	}
-	filteredKeys = h.filterBySearch(filteredKeys, search)
-	h.sortByMode(filteredKeys, params.sortMode)
-
-	// pagination - check query then form value
-	totalKeys := len(filteredKeys)
-	page := 1
-	if p := r.URL.Query().Get("page"); p != "" {
-		if parsed, parseErr := strconv.Atoi(p); parseErr == nil && parsed > 0 {
-			page = parsed
-		}
-	} else if p := r.FormValue("page"); p != "" {
-		if parsed, parseErr := strconv.Atoi(p); parseErr == nil && parsed > 0 {
-			page = parsed
-		}
-	}
-	pr := h.paginate(filteredKeys, page, h.PageSize)
-
-	data := templateData{
-		Keys:     pr.keys,
-		Search:   search,
-		Theme:    h.getTheme(r),
-		ViewMode: params.viewMode,
-		SortMode: params.sortMode,
-		BaseURL:  h.BaseURL,
-		CanWrite: h.Auth.UserCanWrite(username),
-		Username: username,
-		paginationData: paginationData{
-			Page:       pr.page,
-			TotalPages: pr.totalPages,
-			TotalKeys:  totalKeys,
-			HasPrev:    pr.hasPrev,
-			HasNext:    pr.hasNext,
-		},
-		secretsData: secretsData{
-			SecretsFilter:  params.secretsFilter,
-			SecretsEnabled: h.Store.SecretsEnabled(),
-		},
-	}
-
+	data.OOB = true
+	w.Header().Set("HX-Replace-Url", clamped.canonicalURL(h.BaseURL, data.SecretsEnabled))
 	if err := h.tmpl.ExecuteTemplate(w, "keys-table", data); err != nil {
 		log.Printf("[ERROR] failed to execute template: %v", err)
 	}

@@ -1,18 +1,19 @@
 {{define "form"}}
 <div class="modal-header">
-    <h2>{{if .IsNew}}Create Key{{else}}Edit Key{{end}}</h2>
+    <h2 id="drawer-title">{{if .IsNew}}Create Key{{else}}Edit Key{{end}}</h2>
     <div class="modal-header-right">
-        <select id="format" name="format" form="kv-form" class="format-select">
+        <select id="format" name="format" form="kv-form" class="format-select" aria-label="Value format">
             {{range .Formats}}
             <option value="{{.}}"{{if eq . $.Format}} selected{{end}}>{{.}}</option>
             {{end}}
         </select>
-        <button class="modal-close" onclick="hideModal('main-modal')">&times;</button>
+        <button type="button" class="modal-close" aria-label="Close" onclick="hideModal('main-modal')">&times;</button>
     </div>
 </div>
-<form id="kv-form" {{if .IsNew}}hx-post="{{.BaseURL}}/web/keys"{{else}}hx-put="{{.BaseURL}}/web/keys/{{.Key | urlEncode}}"{{end}}
+<form id="kv-form" class="drawer-form" {{if .IsNew}}hx-post="{{.BaseURL}}/web/keys"{{else}}hx-put="{{.BaseURL}}/web/keys/{{.Key | urlEncode}}"{{end}}
       hx-target="#keys-table"
       hx-swap="innerHTML"
+      hx-include="#search-input, #list-filter, #list-sort, #list-dir, #current-page"
       data-close-modal>
     {{if not .IsNew}}<input type="hidden" name="updated_at" value="{{.UpdatedAt}}">{{end}}
     <div class="modal-body">
@@ -43,12 +44,14 @@
             <div class="form-hint">Use slashes to organize keys hierarchically</div>
             {{end}}
         </div>
-        <div class="form-group">
-            <label for="value">Value</label>
-            {{if .IsBinary}}
-            <span class="binary-indicator">Base64 encoded</span>
-            <input type="hidden" name="is_binary" value="true">
-            {{end}}
+        <div class="form-group form-group-grow">
+            <div class="value-label-row">
+                <label for="value">Value</label>
+                {{if .IsBinary}}
+                <span class="binary-indicator">Base64 encoded</span>
+                <input type="hidden" name="is_binary" value="true">
+                {{end}}
+            </div>
             <textarea id="value" name="value" placeholder="Enter value..."
                       {{if not .IsNew}}autofocus{{end}}
                       oninput="var e=document.getElementById('form-error');if(e)e.remove();var s=document.getElementById('save-btn');if(s)s.style.display='';var f=document.getElementById('force-btn');if(f)f.style.display='none'"
@@ -65,10 +68,4 @@
     </div>
     {{end}}
 </form>
-{{if not .IsNew}}
-<style>
-    #main-modal .modal { --modal-width: {{.ModalWidth}}px; }
-    #main-modal textarea#value { min-height: {{.TextareaHeight}}px; }
-</style>
-{{end}}
 {{end}}

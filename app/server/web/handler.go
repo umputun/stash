@@ -170,12 +170,6 @@ func (h *Handler) RegisterLogin(r *routegroup.Bundle, middleware func(http.Handl
 
 // templateFuncs returns custom template functions.
 func templateFuncs() template.FuncMap {
-	// sortModeLabel returns a human-readable label for the sort mode.
-	sortModeLabel := func(mode enum.SortMode) string {
-		s := mode.String()
-		return strings.ToUpper(s[:1]) + s[1:]
-	}
-
 	funcs := template.FuncMap{
 		"formatTime": func(t time.Time) string {
 			return t.Format("2006-01-02 15:04")
@@ -189,10 +183,57 @@ func templateFuncs() template.FuncMap {
 			}
 			return strconv.FormatFloat(float64(size)/(1024*1024), 'f', 1, 64) + " MB"
 		},
-		"urlEncode":     url.PathEscape,
-		"sortModeLabel": sortModeLabel,
-		"add":           func(a, b int) int { return a + b },
-		"sub":           func(a, b int) int { return a - b },
+		"urlEncode": url.PathEscape,
+		"nextSortDir": func(col string, active enum.SortMode, dir string) string {
+			if col == active.String() {
+				if dir == sortDirAsc {
+					return sortDirDesc
+				}
+				return sortDirAsc
+			}
+			if col == enum.SortModeKey.String() {
+				return sortDirAsc
+			}
+			return sortDirDesc
+		},
+		"flipSortDir": func(dir string) string {
+			if dir == sortDirAsc {
+				return sortDirDesc
+			}
+			return sortDirAsc
+		},
+		"ariaSort": func(col string, active enum.SortMode, dir string) string {
+			if col != active.String() {
+				return "none"
+			}
+			if dir == sortDirAsc {
+				return "ascending"
+			}
+			return "descending"
+		},
+		"sortArrow": func(col string, active enum.SortMode, dir string) string {
+			if col != active.String() {
+				return "↕"
+			}
+			if dir == sortDirAsc {
+				return "↑"
+			}
+			return "↓"
+		},
+		"keyPrefix": func(key string) string {
+			if idx := strings.LastIndex(key, "/"); idx >= 0 {
+				return key[:idx+1]
+			}
+			return ""
+		},
+		"keyLeaf": func(key string) string {
+			if idx := strings.LastIndex(key, "/"); idx >= 0 {
+				return key[idx+1:]
+			}
+			return key
+		},
+		"add": func(a, b int) int { return a + b },
+		"sub": func(a, b int) int { return a - b },
 	}
 
 	// add audit template functions
@@ -315,6 +356,8 @@ type templateData struct {
 	Theme    enum.Theme
 	ViewMode enum.ViewMode
 	SortMode enum.SortMode
+	SortDir  string
+	OOB      bool
 
 	// form state
 	Search   string
@@ -380,44 +423,144 @@ func (h *Handler) getSecretsFilter(r *http.Request) enum.SecretsFilter {
 	return enum.SecretsFilterAll
 }
 
-// listParams holds view state parameters extracted from cookies and Set-Cookie headers.
-type listParams struct {
+const (
+	sortDirAsc  = "asc"
+	sortDirDesc = "desc"
+)
+
+type listState struct {
+	search        string
 	viewMode      enum.ViewMode
 	sortMode      enum.SortMode
+	sortDir       string
 	secretsFilter enum.SecretsFilter
+	page          int
 }
 
-// getListParams extracts view/sort/filter state, checking Set-Cookie header for just-set values.
-// this is needed when toggle handlers set cookie and then call handleKeyList in same request.
-func (h *Handler) getListParams(w http.ResponseWriter, r *http.Request) listParams {
-	p := listParams{
+func defaultSortDir(mode enum.SortMode) string {
+	if mode == enum.SortModeKey {
+		return sortDirAsc
+	}
+	return sortDirDesc
+}
+
+func parseSortDir(raw string, mode enum.SortMode) string {
+	switch strings.ToLower(raw) {
+	case sortDirAsc:
+		return sortDirAsc
+	case sortDirDesc:
+		return sortDirDesc
+	default:
+		return defaultSortDir(mode)
+	}
+}
+
+func paramValue(r *http.Request, name string) (string, bool) {
+	if q := r.URL.Query(); q.Has(name) {
+		return q.Get(name), true
+	}
+	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
+		if err := r.ParseForm(); err == nil {
+			if _, ok := r.PostForm[name]; ok {
+				return r.PostForm.Get(name), true
+			}
+		}
+	}
+	return "", false
+}
+
+func (h *Handler) parseListState(r *http.Request) listState {
+	state := listState{
 		viewMode:      h.getViewMode(r),
 		sortMode:      h.getSortMode(r),
 		secretsFilter: h.getSecretsFilter(r),
+		page:          1,
 	}
-	for _, c := range w.Header()["Set-Cookie"] {
-		switch {
-		case strings.Contains(c, "view_mode=cards"):
-			p.viewMode = enum.ViewModeCards
-		case strings.Contains(c, "view_mode=grid"):
-			p.viewMode = enum.ViewModeGrid
-		case strings.Contains(c, "sort_mode=key"):
-			p.sortMode = enum.SortModeKey
-		case strings.Contains(c, "sort_mode=size"):
-			p.sortMode = enum.SortModeSize
-		case strings.Contains(c, "sort_mode=created"):
-			p.sortMode = enum.SortModeCreated
-		case strings.Contains(c, "sort_mode=updated"):
-			p.sortMode = enum.SortModeUpdated
-		case strings.Contains(c, "secrets_filter=all"):
-			p.secretsFilter = enum.SecretsFilterAll
-		case strings.Contains(c, "secrets_filter=secretsonly"):
-			p.secretsFilter = enum.SecretsFilterSecretsOnly
-		case strings.Contains(c, "secrets_filter=keysonly"):
-			p.secretsFilter = enum.SecretsFilterKeysOnly
+
+	if v, ok := paramValue(r, "search"); ok {
+		state.search = v
+	}
+	if v, ok := paramValue(r, "sort"); ok {
+		if parsed, err := enum.ParseSortMode(v); err == nil {
+			state.sortMode = parsed
 		}
 	}
-	return p
+	dirRaw, _ := paramValue(r, "dir")
+	state.sortDir = parseSortDir(dirRaw, state.sortMode)
+
+	if v, ok := paramValue(r, "filter"); ok && v != "" {
+		if parsed, err := enum.ParseSecretsFilter(v); err == nil {
+			state.secretsFilter = parsed
+		}
+	}
+	if v, ok := paramValue(r, "page"); ok && v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			state.page = parsed
+		}
+	}
+	return state
+}
+
+func (s listState) canonicalURL(baseURL string, secretsEnabled bool) string {
+	q := url.Values{}
+	q.Set("sort", s.sortMode.String())
+	q.Set("dir", s.sortDir)
+	if secretsEnabled {
+		q.Set("filter", s.secretsFilter.String())
+	}
+	if s.search != "" {
+		q.Set("search", s.search)
+	}
+	if s.page > 1 {
+		q.Set("page", strconv.Itoa(s.page))
+	}
+	path := baseURL + "/"
+	return path + "?" + q.Encode()
+}
+
+func (h *Handler) buildListData(r *http.Request, state listState) (templateData, listState, error) {
+	secretsEnabled := h.Store.SecretsEnabled()
+	if !secretsEnabled {
+		state.secretsFilter = enum.SecretsFilterAll
+	}
+
+	keys, err := h.Store.List(r.Context(), state.secretsFilter)
+	if err != nil {
+		return templateData{}, state, fmt.Errorf("list keys: %w", err)
+	}
+
+	username := h.getCurrentUser(r)
+	filteredKeys := h.filterKeysByPermission(username, keys)
+	filteredKeys = h.filterBySearch(filteredKeys, state.search)
+	h.sortKeys(filteredKeys, state.sortMode, state.sortDir)
+
+	totalKeys := len(filteredKeys)
+	pr := h.paginate(filteredKeys, state.page, h.PageSize)
+	state.page = pr.page
+
+	data := templateData{
+		Keys:     pr.keys,
+		Search:   state.search,
+		Theme:    h.getTheme(r),
+		ViewMode: state.viewMode,
+		SortMode: state.sortMode,
+		SortDir:  state.sortDir,
+		BaseURL:  h.BaseURL,
+		CanWrite: h.Auth.UserCanWrite(username),
+		Username: username,
+		paginationData: paginationData{
+			Page:       pr.page,
+			TotalPages: pr.totalPages,
+			TotalKeys:  totalKeys,
+			HasPrev:    pr.hasPrev,
+			HasNext:    pr.hasNext,
+		},
+		secretsData: secretsData{
+			SecretsFilter:  state.secretsFilter,
+			SecretsEnabled: secretsEnabled,
+		},
+	}
+	return data, state, nil
 }
 
 // url returns a URL path with the base URL prefix.
@@ -462,26 +605,28 @@ func (h *Handler) getAuthor(username string) git.Author {
 	return git.Author{Name: username, Email: username + "@stash"}
 }
 
-// sortByMode sorts a slice by the given mode using a key accessor.
-func (h *Handler) sortByMode(keys []keyWithPermission, mode enum.SortMode) {
-	switch mode {
-	case enum.SortModeKey:
-		sort.Slice(keys, func(i, j int) bool {
-			return strings.ToLower(keys[i].Key) < strings.ToLower(keys[j].Key)
-		})
-	case enum.SortModeSize:
-		sort.Slice(keys, func(i, j int) bool {
-			return keys[i].Size > keys[j].Size // largest first
-		})
-	case enum.SortModeCreated:
-		sort.Slice(keys, func(i, j int) bool {
-			return keys[i].CreatedAt.After(keys[j].CreatedAt) // newest first
-		})
-	default: // updated
-		sort.Slice(keys, func(i, j int) bool {
-			return keys[i].UpdatedAt.After(keys[j].UpdatedAt) // newest first
-		})
-	}
+func (h *Handler) sortKeys(keys []keyWithPermission, mode enum.SortMode, dir string) {
+	asc := dir == sortDirAsc
+	sort.Slice(keys, func(i, j int) bool {
+		var cmp int
+		switch mode {
+		case enum.SortModeKey:
+			cmp = strings.Compare(strings.ToLower(keys[i].Key), strings.ToLower(keys[j].Key))
+		case enum.SortModeSize:
+			cmp = keys[i].Size - keys[j].Size
+		case enum.SortModeCreated:
+			cmp = keys[i].CreatedAt.Compare(keys[j].CreatedAt)
+		default:
+			cmp = keys[i].UpdatedAt.Compare(keys[j].UpdatedAt)
+		}
+		if cmp == 0 {
+			return keys[i].Key < keys[j].Key
+		}
+		if asc {
+			return cmp < 0
+		}
+		return cmp > 0
+	})
 }
 
 // valueForDisplay converts a byte slice to a display string, detecting binary content.
