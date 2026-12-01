@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.22.0] - 2026-12-01
+
+### Added
+- Redesigned web UI with higher-contrast light and dark themes for Keys, Audit Log and Login (#165)
+  - Key values, forms and history open in a slide-over drawer; drafts survive a failed validation or a conflict
+  - Sort by Key, Size, Updated or Created in either direction, from the table headers or the controls in card view and narrow layouts
+  - Choose All, Keys or Secrets directly; search, sort, direction, filter and page are kept in the URL
+- `--git.url` makes a git remote hold the key history, with the local repository as a copy that can be lost (#144)
+  - Clones a missing repository, commits the differences with the database on start, and pushes in the background; the database must persist, and only pushed commits survive the loss of the local copy
+  - Opt-in, one stash instance per branch; `restore` accepts it too
+
+### Changed
+- Key history is built from the `key:` line of commit messages, so commits made by hand without that line no longer appear in a key's history; `restore` still reads their values (#144)
+- Git refuses keys with ASCII control characters, and refuses keys with an empty, `.` or `.git` (any case) directory part before writing their file; new writes of such keys stay in the database only (#144)
+- On shutdown the server waits for in-flight requests, up to `--server.shutdown-timeout` (#144)
+- `--git.ssh-key` takes the SSH user from the remote URL, `git` when it names none; it was always `git` before (#144)
+- Dependency updates across the Go, JavaScript, Java and Rust modules and the CI workflows, including the held-back SDK majors (#150)
+
+### Fixed
+- Concurrent writes of a key could leave git's latest value older than the database value. The database write and its commit run under one lock now (#144)
+- A change of format alone was missing from history when the stored file stayed the same, because git refused the empty commit (#144)
+- `restore` reads the committed values of the revision instead of the files on disk (#144)
+
 ## [0.21.0] - 2026-09-07
 
 Security fixes from a review of the server (#133). See Changed for the items affecting existing deployments.
