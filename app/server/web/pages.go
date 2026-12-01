@@ -4,6 +4,8 @@ import (
 	"net/http"
 
 	log "github.com/go-pkgz/lgr"
+
+	"github.com/umputun/stash/app/enum"
 )
 
 // handleIndex renders the main page.
@@ -57,9 +59,15 @@ func (h *Handler) handleViewModeToggle(w http.ResponseWriter, r *http.Request) {
 	h.renderKeyList(w, r, state)
 }
 
-// handleSortToggle cycles through sort modes: updated -> key -> size -> created -> updated.
+// handleSortToggle updates the sort preference cookie from an explicit sort value or cycles the current cookie mode.
 func (h *Handler) handleSortToggle(w http.ResponseWriter, r *http.Request) {
+	query, form := h.parseRequestParams(r)
 	newMode := h.getSortMode(r).Next()
+	if raw, ok := h.paramValue(query, form, "sort"); ok {
+		if parsed, err := enum.ParseSortMode(raw); err == nil {
+			newMode = parsed
+		}
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "sort_mode",
 		Value:    newMode.String(),
@@ -71,14 +79,21 @@ func (h *Handler) handleSortToggle(w http.ResponseWriter, r *http.Request) {
 
 	state := h.parseListState(r)
 	state.sortMode = newMode
-	state.sortDir = defaultSortDir(newMode)
+	dirRaw, _ := h.paramValue(query, form, "dir")
+	state.sortDir = h.parseSortDir(dirRaw, newMode)
 	state.page = 1
 	h.renderKeyList(w, r, state)
 }
 
-// handleSecretsFilterToggle cycles through secrets filters: all -> secrets -> keys -> all.
+// handleSecretsFilterToggle updates the secrets filter cookie from an explicit filter value or cycles the current cookie mode.
 func (h *Handler) handleSecretsFilterToggle(w http.ResponseWriter, r *http.Request) {
+	query, form := h.parseRequestParams(r)
 	newFilter := h.getSecretsFilter(r).Next()
+	if raw, ok := h.paramValue(query, form, "filter"); ok {
+		if parsed, err := enum.ParseSecretsFilter(raw); err == nil {
+			newFilter = parsed
+		}
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "secrets_filter",
 		Value:    newFilter.String(),

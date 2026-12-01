@@ -322,6 +322,7 @@ func TestSecrets_FilterToggle(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, regularVisible, "regular key should NOT be visible in Secrets filter")
 
+	waitVisible(t, filterKeys)
 	require.NoError(t, filterKeys.Click())
 	assert.Eventually(t, func() bool {
 		p, e := page.Locator("#filter-keys").GetAttribute("aria-pressed")
@@ -336,6 +337,7 @@ func TestSecrets_FilterToggle(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, secretVisible, "secret key should NOT be visible in Keys filter")
 
+	waitVisible(t, filterAll)
 	require.NoError(t, filterAll.Click())
 	assert.Eventually(t, func() bool {
 		p, e := page.Locator("#filter-all").GetAttribute("aria-pressed")
@@ -389,12 +391,16 @@ func TestSecrets_HeldFilterBusyBeforeSort(t *testing.T) {
 
 	var (
 		mu             sync.Mutex
+		releaseOnce    sync.Once
 		secretsStarted = make(chan struct{})
 		releaseSecrets = make(chan struct{})
 		secretsDone    = make(chan struct{})
 		secretsHit     bool
 	)
-	require.NoError(t, page.Route("**/web/keys*", func(route playwright.Route) {
+	unlockSecrets := func() { releaseOnce.Do(func() { close(releaseSecrets) }) }
+	defer unlockSecrets()
+
+	require.NoError(t, page.Route("**/web/secrets-filter*", func(route playwright.Route) {
 		parsed, parseErr := url.Parse(route.Request().URL())
 		if parseErr == nil && parsed.Query().Get("filter") == "secretsonly" {
 			mu.Lock()
@@ -434,7 +440,21 @@ func TestSecrets_HeldFilterBusyBeforeSort(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, searchDisabled, "search input should stay enabled while Secrets filter is in flight")
 
-	close(releaseSecrets)
+	_, err = page.Evaluate(`() => {
+		window.__deferredSearch = false;
+		document.body.addEventListener('htmx:beforeRequest', (evt) => {
+			if (evt.detail.elt && evt.detail.elt.id === 'search-input' && evt.defaultPrevented) {
+				window.__deferredSearch = true;
+			}
+		});
+	}`)
+	require.NoError(t, err)
+	require.NoError(t, page.Locator("#search-input").Fill("e2e-filter-sort/"))
+	assert.Eventually(t, func() bool {
+		v, e := page.Evaluate("window.__deferredSearch")
+		return e == nil && v == true
+	}, 5*time.Second, 50*time.Millisecond, "debounced search should be deferred while Secrets filter is held")
+	unlockSecrets()
 	select {
 	case <-secretsDone:
 	case <-time.After(5 * time.Second):
@@ -444,9 +464,12 @@ func TestSecrets_HeldFilterBusyBeforeSort(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		p, e1 := page.Locator("#filter-secrets").GetAttribute("aria-pressed")
 		dis, e2 := page.Locator("#sort-col-size").IsDisabled()
-		return e1 == nil && e2 == nil && p == "true" && !dis
+		return e1 == nil && e2 == nil && p == "true" && !dis &&
+			strings.Contains(page.URL(), "filter=secretsonly") &&
+			strings.Contains(page.URL(), "search=e2e-filter-sort")
 	}, 5*time.Second, 100*time.Millisecond)
 
+	waitVisible(t, page.Locator("#sort-col-size"))
 	require.NoError(t, page.Locator("#sort-col-size").Click())
 	assert.Eventually(t, func() bool {
 		return strings.Contains(page.URL(), "filter=secretsonly") &&
@@ -464,6 +487,16 @@ func TestSecrets_HeldFilterBusyBeforeSort(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{largeSecret, smallSecret}, rows)
 	require.NoError(t, page.UnrouteAll())
+
+	_, err = page.Goto(secretsBaseURL + "/")
+	require.NoError(t, err)
+	waitVisible(t, page.Locator("table.keys-table"))
+	pressed, err = page.Locator("#filter-secrets").GetAttribute("aria-pressed")
+	require.NoError(t, err)
+	assert.Equal(t, "true", pressed, "persisted secrets filter should survive bare index load")
+	sortAttr, err = page.Locator("th.col-key-size").GetAttribute("aria-sort")
+	require.NoError(t, err)
+	assert.Equal(t, "descending", sortAttr, "persisted sort mode should survive bare index load")
 }
 
 func TestSecrets_ScopedSecretsAccess(t *testing.T) {
@@ -666,7 +699,7 @@ func TestSecrets_History(t *testing.T) {
 	waitVisible(t, modal)
 
 	// click history button
-	historyBtn := page.Locator(`button:has-text("History")`)
+	historyBtn := modal.Locator(`button:has-text("History")`)
 	waitVisible(t, historyBtn)
 	require.NoError(t, historyBtn.Click())
 

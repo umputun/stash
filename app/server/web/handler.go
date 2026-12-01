@@ -372,10 +372,6 @@ type templateData struct {
 	Username     string // current logged-in username
 	IsAdmin      bool   // user has admin privileges
 
-	// modal sizing
-	ModalWidth     int
-	TextareaHeight int
-
 	// embedded groups
 	conflictData
 	paginationData
@@ -437,39 +433,44 @@ type listState struct {
 	page          int
 }
 
-func defaultSortDir(mode enum.SortMode) string {
+func (h *Handler) defaultSortDir(mode enum.SortMode) string {
 	if mode == enum.SortModeKey {
 		return sortDirAsc
 	}
 	return sortDirDesc
 }
 
-func parseSortDir(raw string, mode enum.SortMode) string {
+func (h *Handler) parseSortDir(raw string, mode enum.SortMode) string {
 	switch strings.ToLower(raw) {
 	case sortDirAsc:
 		return sortDirAsc
 	case sortDirDesc:
 		return sortDirDesc
 	default:
-		return defaultSortDir(mode)
+		return h.defaultSortDir(mode)
 	}
 }
 
-func paramValue(r *http.Request, name string) (string, bool) {
-	if q := r.URL.Query(); q.Has(name) {
-		return q.Get(name), true
+func (h *Handler) parseRequestParams(r *http.Request) (query, form url.Values) {
+	query = r.URL.Query()
+	if r.ParseForm() == nil {
+		form = r.PostForm
 	}
-	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
-		if err := r.ParseForm(); err == nil {
-			if _, ok := r.PostForm[name]; ok {
-				return r.PostForm.Get(name), true
-			}
-		}
+	return query, form
+}
+
+func (h *Handler) paramValue(query, form url.Values, name string) (string, bool) {
+	if query.Has(name) {
+		return query.Get(name), true
+	}
+	if form != nil && form.Has(name) {
+		return form.Get(name), true
 	}
 	return "", false
 }
 
 func (h *Handler) parseListState(r *http.Request) listState {
+	query, form := h.parseRequestParams(r)
 	state := listState{
 		viewMode:      h.getViewMode(r),
 		sortMode:      h.getSortMode(r),
@@ -477,23 +478,23 @@ func (h *Handler) parseListState(r *http.Request) listState {
 		page:          1,
 	}
 
-	if v, ok := paramValue(r, "search"); ok {
+	if v, ok := h.paramValue(query, form, "search"); ok {
 		state.search = v
 	}
-	if v, ok := paramValue(r, "sort"); ok {
+	if v, ok := h.paramValue(query, form, "sort"); ok {
 		if parsed, err := enum.ParseSortMode(v); err == nil {
 			state.sortMode = parsed
 		}
 	}
-	dirRaw, _ := paramValue(r, "dir")
-	state.sortDir = parseSortDir(dirRaw, state.sortMode)
+	dirRaw, _ := h.paramValue(query, form, "dir")
+	state.sortDir = h.parseSortDir(dirRaw, state.sortMode)
 
-	if v, ok := paramValue(r, "filter"); ok && v != "" {
+	if v, ok := h.paramValue(query, form, "filter"); ok && v != "" {
 		if parsed, err := enum.ParseSecretsFilter(v); err == nil {
 			state.secretsFilter = parsed
 		}
 	}
-	if v, ok := paramValue(r, "page"); ok && v != "" {
+	if v, ok := h.paramValue(query, form, "page"); ok && v != "" {
 		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
 			state.page = parsed
 		}

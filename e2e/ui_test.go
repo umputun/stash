@@ -157,6 +157,7 @@ func TestUI_SortHeadersAndStateRetention(t *testing.T) {
 	}, 5*time.Second, 100*time.Millisecond)
 	assert.Equal(t, []string{kA, kB, kC}, rowOrder())
 
+	waitVisible(t, page.Locator("#sort-col-key"))
 	require.NoError(t, page.Locator("#sort-col-key").Click())
 	assert.Eventually(t, func() bool {
 		s, e := page.Locator("th.col-key-name").GetAttribute("aria-sort")
@@ -166,6 +167,7 @@ func TestUI_SortHeadersAndStateRetention(t *testing.T) {
 	assert.Contains(t, page.URL(), "sort=key")
 	assert.Contains(t, page.URL(), "dir=desc")
 
+	waitVisible(t, page.Locator("#sort-col-size"))
 	require.NoError(t, page.Locator("#sort-col-size").Click())
 	assert.Eventually(t, func() bool {
 		s, e := page.Locator("th.col-key-size").GetAttribute("aria-sort")
@@ -173,6 +175,7 @@ func TestUI_SortHeadersAndStateRetention(t *testing.T) {
 	}, 5*time.Second, 100*time.Millisecond)
 	assert.Equal(t, []string{kB, kC, kA}, rowOrder())
 
+	waitVisible(t, page.Locator("#sort-col-size"))
 	require.NoError(t, page.Locator("#sort-col-size").Click())
 	assert.Eventually(t, func() bool {
 		s, e := page.Locator("th.col-key-size").GetAttribute("aria-sort")
@@ -221,8 +224,7 @@ func TestUI_SortHeadersAndStateRetention(t *testing.T) {
 	waitVisible(t, page.Locator("table.keys-table"))
 	require.NoError(t, page.Locator("#search-input").Fill(""))
 	assert.Eventually(t, func() bool {
-		v, e := page.Locator("#search-input").InputValue()
-		return e == nil && v == ""
+		return !strings.Contains(page.URL(), "search=")
 	}, 5*time.Second, 100*time.Millisecond)
 }
 
@@ -249,11 +251,15 @@ func TestUI_DelayedSearchDoesNotUndoSortAndSingleValuedInitialRequest(t *testing
 
 	var (
 		mu              sync.Mutex
+		releaseOnce     sync.Once
+		viewModeOnce    sync.Once
+		s1FailOnce      sync.Once
+		s2FailOnce      sync.Once
 		search1Started  = make(chan struct{})
 		search2Started  = make(chan struct{})
 		releaseSearches = make(chan struct{})
-		search1Settled  = make(chan struct{})
-		search2Settled  = make(chan struct{})
+		search1Failed   = make(chan struct{})
+		search2Failed   = make(chan struct{})
 		viewModeStarted = make(chan struct{})
 		releaseViewMode = make(chan struct{})
 		viewModeDone    = make(chan struct{})
@@ -262,6 +268,23 @@ func TestUI_DelayedSearchDoesNotUndoSortAndSingleValuedInitialRequest(t *testing
 		viewModeHit     bool
 		firstQuery      url.Values
 	)
+	unlockSearches := func() { releaseOnce.Do(func() { close(releaseSearches) }) }
+	unlockViewMode := func() { viewModeOnce.Do(func() { close(releaseViewMode) }) }
+	defer unlockSearches()
+	defer unlockViewMode()
+
+	page.OnRequestFailed(func(req playwright.Request) {
+		parsed, parseErr := url.Parse(req.URL())
+		if parseErr != nil || !strings.HasSuffix(parsed.Path, "/web/keys") {
+			return
+		}
+		switch parsed.Query().Get("search") {
+		case "e2e-r":
+			s1FailOnce.Do(func() { close(search1Failed) })
+		case prefix:
+			s2FailOnce.Do(func() { close(search2Failed) })
+		}
+	})
 
 	require.NoError(t, page.Route("**/web/keys*", func(route playwright.Route) {
 		rawURL := route.Request().URL()
@@ -285,14 +308,12 @@ func TestUI_DelayedSearchDoesNotUndoSortAndSingleValuedInitialRequest(t *testing
 				close(search1Started)
 				<-releaseSearches
 				_ = route.Continue()
-				close(search1Settled)
 				return
 			}
 			if isSecond {
 				close(search2Started)
 				<-releaseSearches
 				_ = route.Continue()
-				close(search2Settled)
 				return
 			}
 		}
@@ -336,12 +357,12 @@ func TestUI_DelayedSearchDoesNotUndoSortAndSingleValuedInitialRequest(t *testing
 		return e == nil && s == "descending"
 	}, 5*time.Second, 100*time.Millisecond)
 
-	close(releaseSearches)
-	for _, ch := range []chan struct{}{search1Settled, search2Settled} {
+	unlockSearches()
+	for _, ch := range []chan struct{}{search1Failed, search2Failed} {
 		select {
 		case <-ch:
 		case <-time.After(5 * time.Second):
-			t.Fatal("held search route did not settle")
+			t.Fatal("held search request was not aborted")
 		}
 	}
 
@@ -378,7 +399,7 @@ func TestUI_DelayedSearchDoesNotUndoSortAndSingleValuedInitialRequest(t *testing
 	require.NoError(t, err)
 	assert.True(t, viewDisabled, "view-mode button should be busy while POST is in flight")
 
-	close(releaseViewMode)
+	unlockViewMode()
 	select {
 	case <-viewModeDone:
 	case <-time.After(5 * time.Second):
@@ -404,9 +425,169 @@ func TestUI_DelayedSearchDoesNotUndoSortAndSingleValuedInitialRequest(t *testing
 	waitVisible(t, page.Locator("table.keys-table"))
 	require.NoError(t, page.Locator("#search-input").Fill(""))
 	assert.Eventually(t, func() bool {
-		v, e := page.Locator("#search-input").InputValue()
-		return e == nil && v == ""
+		return !strings.Contains(page.URL(), "search=")
 	}, 5*time.Second, 100*time.Millisecond)
+}
+
+func TestUI_BusyRecoveryKeyboardFocusAndWriteOverlap(t *testing.T) {
+	page := newPage(t)
+	login(t, page, "admin", "testpass")
+
+	prefix := "e2e-busy/"
+	kSmall := prefix + "alpha"
+	kLarge := prefix + "beta"
+	kDrop := prefix + "drop"
+	createKey(t, page, kSmall, "tiny")
+	createKey(t, page, kLarge, "much-larger-payload-value")
+	createKey(t, page, kDrop, "to-be-deleted")
+	defer cleanupKeys(t, page, prefix)
+
+	_, err := page.Goto(baseURL + "/?search=" + url.QueryEscape(prefix))
+	require.NoError(t, err)
+	waitVisible(t, page.Locator("table.keys-table"))
+
+	t.Run("keyboard enter preserves focus across busy disable and swap", func(t *testing.T) {
+		var once sync.Once
+		sortStarted := make(chan struct{})
+		releaseSort := make(chan struct{})
+		unlock := func() { once.Do(func() { close(releaseSort) }) }
+		defer unlock()
+
+		var hit bool
+		require.NoError(t, page.Route("**/web/sort*", func(route playwright.Route) {
+			if !hit {
+				hit = true
+				close(sortStarted)
+				<-releaseSort
+			}
+			_ = route.Continue()
+		}))
+
+		require.NoError(t, page.Locator("#sort-col-size").Focus())
+		require.NoError(t, page.Keyboard().Press("Enter"))
+		select {
+		case <-sortStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("keyboard sort request did not start")
+		}
+		unlock()
+
+		assert.Eventually(t, func() bool {
+			s, e1 := page.Locator("th.col-key-size").GetAttribute("aria-sort")
+			busy, e2 := page.Locator("#keys-table").GetAttribute("aria-busy")
+			return e1 == nil && e2 == nil && s == "descending" && busy == ""
+		}, 5*time.Second, 100*time.Millisecond)
+
+		activeID, evalErr := page.Evaluate("document.activeElement ? document.activeElement.id : ''")
+		require.NoError(t, evalErr)
+		assert.Equal(t, "sort-col-size", activeID)
+		require.NoError(t, page.UnrouteAll())
+	})
+
+	t.Run("failed explicit transition clears busy state", func(t *testing.T) {
+		aborted := make(chan struct{})
+		var once sync.Once
+		require.NoError(t, page.Route("**/web/sort*", func(route playwright.Route) {
+			once.Do(func() { close(aborted) })
+			_ = route.Abort("failed")
+		}))
+
+		waitVisible(t, page.Locator("#sort-col-key"))
+		require.NoError(t, page.Locator("#sort-col-key").Click())
+		select {
+		case <-aborted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("failed sort route was not hit")
+		}
+		assert.Eventually(t, func() bool {
+			busy, e1 := page.Locator("#keys-table").GetAttribute("aria-busy")
+			dis, e2 := page.Locator("#sort-col-key").IsDisabled()
+			return e1 == nil && e2 == nil && busy == "" && !dis
+		}, 5*time.Second, 100*time.Millisecond)
+		require.NoError(t, page.UnrouteAll())
+	})
+
+	t.Run("write swap during held sort clears busy and allows next sort", func(t *testing.T) {
+		var (
+			delOnce     sync.Once
+			sortOnce    sync.Once
+			delStarted  = make(chan struct{})
+			releaseDel  = make(chan struct{})
+			sortStarted = make(chan struct{})
+			releaseSort = make(chan struct{})
+			delHit      bool
+			sortHit     bool
+		)
+		unlockDel := func() { delOnce.Do(func() { close(releaseDel) }) }
+		unlockSort := func() { sortOnce.Do(func() { close(releaseSort) }) }
+		defer unlockDel()
+		defer unlockSort()
+
+		require.NoError(t, page.Route("**/web/keys/*", func(route playwright.Route) {
+			if route.Request().Method() == "DELETE" && !delHit {
+				delHit = true
+				close(delStarted)
+				<-releaseDel
+			}
+			_ = route.Continue()
+		}))
+		require.NoError(t, page.Route("**/web/sort*", func(route playwright.Route) {
+			if !sortHit {
+				sortHit = true
+				close(sortStarted)
+				<-releaseSort
+			}
+			_ = route.Continue()
+		}))
+
+		row := page.Locator(fmt.Sprintf(`tr:has-text(%q)`, kDrop))
+		waitVisible(t, row)
+		require.NoError(t, row.Locator(".btn-danger").Click())
+		waitVisible(t, page.Locator("#confirm-modal.active"))
+		require.NoError(t, page.Locator("#confirm-delete-btn").Click())
+		select {
+		case <-delStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("delete request did not start")
+		}
+
+		require.NoError(t, page.Keyboard().Press("Escape"))
+		waitHidden(t, page.Locator("#confirm-modal.active"))
+
+		waitVisible(t, page.Locator("#sort-col-key"))
+		require.NoError(t, page.Locator("#sort-col-key").Click())
+		select {
+		case <-sortStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("sort request did not start")
+		}
+
+		unlockDel()
+		waitHidden(t, row)
+		sizeDisabledAfterDel, err := page.Locator("#sort-col-size").IsDisabled()
+		require.NoError(t, err)
+		assert.True(t, sizeDisabledAfterDel, "replacement sort control should remain disabled while preference POST is still held")
+		busyAfterDel, err := page.Locator("#keys-table").GetAttribute("aria-busy")
+		require.NoError(t, err)
+		assert.Equal(t, "true", busyAfterDel)
+		unlockSort()
+
+		assert.Eventually(t, func() bool {
+			busy, e1 := page.Locator("#keys-table").GetAttribute("aria-busy")
+			dis, e2 := page.Locator("#sort-col-size").IsDisabled()
+			return e1 == nil && e2 == nil && busy == "" && !dis
+		}, 5*time.Second, 100*time.Millisecond)
+		require.NoError(t, page.UnrouteAll())
+
+		waitVisible(t, page.Locator("#sort-col-size"))
+		require.NoError(t, page.Locator("#sort-col-size").Click())
+		assert.Eventually(t, func() bool {
+			return strings.Contains(page.URL(), "sort=size") && strings.Contains(page.URL(), "dir=desc")
+		}, 5*time.Second, 100*time.Millisecond)
+		rows, err := page.Locator("table.keys-table tbody td.key-cell .key-text").AllTextContents()
+		require.NoError(t, err)
+		assert.Equal(t, []string{kLarge, kSmall}, rows)
+	})
 }
 
 func TestUI_FormatSelector(t *testing.T) {

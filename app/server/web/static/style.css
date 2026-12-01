@@ -19,6 +19,8 @@
     --color-danger: #B91C1C;
     --color-danger-hover: #991B1B;
     --color-danger-border: #DC2626;
+    --color-danger-filled: #B91C1C;
+    --color-danger-filled-hover: #991B1B;
     --color-danger-soft: #FEE2E2;
     --color-success: #0F5E52;
     --color-success-soft: #D3F4EC;
@@ -372,14 +374,14 @@ body {
 }
 
 .btn-danger-filled {
-    background-color: var(--color-danger-border);
+    background-color: var(--color-danger-filled);
     color: #FFFFFF;
-    border-color: var(--color-danger-border);
+    border-color: var(--color-danger-filled);
 }
 
 .btn-danger-filled:hover {
-    background-color: var(--color-danger-hover);
-    border-color: var(--color-danger-hover);
+    background-color: var(--color-danger-filled-hover);
+    border-color: var(--color-danger-filled-hover);
 }
 
 .btn-small {

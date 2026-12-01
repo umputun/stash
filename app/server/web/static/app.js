@@ -43,12 +43,12 @@ function restoreFocus() {
     const opener = lastOpener;
     lastOpener = null;
     if (opener && opener.isConnected && typeof opener.focus === 'function') {
-        opener.focus();
+        opener.focus({ preventScroll: true });
         return;
     }
     const search = document.querySelector('input[name="search"]');
     if (search) {
-        search.focus();
+        search.focus({ preventScroll: true });
     }
 }
 
@@ -147,6 +147,7 @@ const EXPLICIT_LIST_CONTROLS = '#secrets-filter-group button, #cards-sort-contro
 
 let activeExplicitXhr = null;
 let pendingSearch = false;
+let lastBusyFocusId = null;
 
 function abortSearch() {
     const search = document.getElementById('search-input');
@@ -166,6 +167,10 @@ function setListBusy(busy) {
         }
     }
     if (busy) {
+        const active = document.activeElement;
+        if (active && active.id && active.matches && active.matches(EXPLICIT_LIST_CONTROLS)) {
+            lastBusyFocusId = active.id;
+        }
         document.querySelectorAll(EXPLICIT_LIST_CONTROLS).forEach(function(el) {
             if (!el.disabled) {
                 el.disabled = true;
@@ -178,6 +183,16 @@ function setListBusy(busy) {
         el.disabled = false;
         el.removeAttribute('data-list-busy');
     });
+    if (lastBusyFocusId) {
+        const restoreId = lastBusyFocusId;
+        lastBusyFocusId = null;
+        if (!document.activeElement || document.activeElement === document.body) {
+            const next = document.getElementById(restoreId);
+            if (next && !next.disabled && typeof next.focus === 'function') {
+                next.focus({ preventScroll: true });
+            }
+        }
+    }
 }
 
 function flushPendingSearch() {
@@ -189,7 +204,14 @@ function flushPendingSearch() {
     }
 }
 
-// keep one explicit list transition in flight; defer search until it settles and leave writes outside read cancellation
+function clearActiveExplicit(xhr) {
+    if (!xhr || xhr !== activeExplicitXhr) return;
+    activeExplicitXhr = null;
+    setListBusy(false);
+    queueMicrotask(flushPendingSearch);
+}
+
+// keep one explicit list transition in flight; defer search until it settles and leave writes/preference POSTs outside read cancellation
 document.body.addEventListener('htmx:beforeRequest', function(evt) {
     const target = evt.detail.target;
     if (!target || target.id !== 'keys-table') return;
@@ -204,21 +226,27 @@ document.body.addEventListener('htmx:beforeRequest', function(evt) {
         return;
     }
 
-    abortSearch();
-    pendingSearch = false;
-
-    const isExplicitTransition = (elt && elt.id === 'view-mode-btn') || verb === 'get';
-    if (isExplicitTransition) {
+    const isExplicitPrefPost = Boolean(elt && elt.matches && elt.matches(EXPLICIT_LIST_CONTROLS) && verb === 'post');
+    if (isExplicitPrefPost || verb === 'get') {
         if (activeExplicitXhr) {
             evt.preventDefault();
             return;
         }
-        activeExplicitXhr = evt.detail.xhr;
-        activeExplicitXhr._listKind = elt && elt.id === 'view-mode-btn' ? 'viewMode' : 'explicitRead';
+        abortSearch();
+        pendingSearch = false;
+        const xhr = evt.detail.xhr;
+        activeExplicitXhr = xhr;
+        xhr._listKind = isExplicitPrefPost ? 'prefPost' : 'explicitRead';
+        xhr.addEventListener('loadend', function() {
+            queueMicrotask(function() { clearActiveExplicit(xhr); });
+        });
         setListBusy(true);
         return;
     }
 
+    abortSearch();
+    pendingSearch = false;
+    evt.detail.xhr._listKind = 'mutation';
     if (activeExplicitXhr && activeExplicitXhr._listKind === 'explicitRead') {
         const prev = activeExplicitXhr;
         activeExplicitXhr = null;
@@ -227,13 +255,24 @@ document.body.addEventListener('htmx:beforeRequest', function(evt) {
     }
 });
 
-document.body.addEventListener('htmx:afterRequest', function(evt) {
+// retire an overlapping explicit read before a mutation swap detaches its source element
+document.body.addEventListener('htmx:beforeSwap', function(evt) {
+    const target = evt.detail.target;
+    if (!target || target.id !== 'keys-table' || !evt.detail.shouldSwap) return;
     const xhr = evt.detail.xhr;
-    if (xhr && xhr === activeExplicitXhr) {
+    if (!xhr || xhr._listKind !== 'mutation') return;
+    if (activeExplicitXhr && activeExplicitXhr._listKind === 'explicitRead') {
+        const prev = activeExplicitXhr;
         activeExplicitXhr = null;
         setListBusy(false);
+        prev.abort();
         queueMicrotask(flushPendingSearch);
     }
+});
+
+document.body.addEventListener('htmx:afterRequest', function(evt) {
+    const xhr = evt.detail.xhr;
+    clearActiveExplicit(xhr);
 
     // validation and conflicts return 200 with an updated form
     if (evt.detail.successful) {
@@ -249,5 +288,7 @@ document.body.addEventListener('htmx:afterSwap', function(evt) {
     const target = evt.detail.target;
     if (target && target.id === 'modal-content') {
         showModal('main-modal');
+    } else if (target && target.id === 'keys-table' && activeExplicitXhr) {
+        setListBusy(true);
     }
 });

@@ -22,7 +22,7 @@ func TestHistory_ShowsCommits(t *testing.T) {
 	modal := viewKey(t, page, keyName)
 
 	// click history button
-	require.NoError(t, page.Locator(`button:has-text("History")`).Click())
+	require.NoError(t, modal.Locator(`button:has-text("History")`).Click())
 	historyTable := page.Locator(".history-table")
 	waitVisible(t, historyTable)
 
@@ -49,7 +49,7 @@ func TestHistory_ViewSpecificRevision(t *testing.T) {
 	modal := viewKey(t, page, keyName)
 
 	// click history
-	require.NoError(t, page.Locator(`button:has-text("History")`).Click())
+	require.NoError(t, modal.Locator(`button:has-text("History")`).Click())
 	historyTable := page.Locator(".history-table")
 	waitVisible(t, historyTable)
 
@@ -83,7 +83,7 @@ func TestHistory_RestoreRevision(t *testing.T) {
 	modal := viewKey(t, page, keyName)
 
 	// click history
-	require.NoError(t, page.Locator(`button:has-text("History")`).Click())
+	require.NoError(t, modal.Locator(`button:has-text("History")`).Click())
 	historyTable := page.Locator(".history-table")
 	waitVisible(t, historyTable)
 

@@ -176,12 +176,12 @@ Query filters: key (prefix with `*`), actor, actor_type, action, result, from, t
 ## Web UI Routes
 
 ```
-GET    /                              # main page with key list
-GET    /web/keys                      # HTMX partial: key table (supports ?search=)
+GET    /                              # main page with key list (supports ?search=&sort=&dir=&filter=&page=)
+GET    /web/keys                      # HTMX partial: key table (supports ?search=&sort=&dir=&filter=&page=, sets HX-Replace-Url)
 GET    /web/keys/new                  # HTMX partial: new key form
-GET    /web/keys/view/{key...}        # HTMX partial: view modal
+GET    /web/keys/view/{key...}        # HTMX partial: view drawer
 GET    /web/keys/edit/{key...}        # HTMX partial: edit form
-GET    /web/keys/history/{key...}     # HTMX partial: history modal (requires git)
+GET    /web/keys/history/{key...}     # HTMX partial: history drawer (requires git)
 GET    /web/keys/revision/{key...}    # HTMX partial: revision view (requires git)
 POST   /web/keys                      # create new key
 PUT    /web/keys/{key...}             # update key value
@@ -189,8 +189,8 @@ DELETE /web/keys/{key...}             # delete key
 POST   /web/keys/restore/{key...}     # restore key to revision (requires git)
 POST   /web/theme                     # toggle theme (light/dark)
 POST   /web/view-mode                 # toggle view mode (grid/cards)
-POST   /web/sort                      # cycle sort order
-POST   /web/secrets-filter            # cycle secrets filter (all/secrets/keys)
+POST   /web/sort                      # set sort preference (explicit sort/dir or cycle fallback)
+POST   /web/secrets-filter            # set secrets filter preference (explicit filter or cycle fallback)
 ```
 
 ## Audit UI Routes (admin only, requires --audit.enabled)
@@ -292,11 +292,13 @@ POST   /logout                   # clear session, redirect to login
 - `select[name="format"]` - format dropdown
 - `#modal-content button[type="submit"]` - submit button
 
-**Header Controls:**
+**Header & Toolbar Controls:**
 - `form[hx-post="/web/theme"] button` - theme toggle
-- `button[hx-post="/web/view-mode"]` - view mode toggle
-- `.sort-button` - sort toggle
-- `input[name="search"]` - search input (300ms debounce)
+- `#view-mode-btn` (`button[hx-post="/web/view-mode"]`) - view mode toggle
+- `#sort-col-key`, `#sort-col-size`, `#sort-col-updated`, `#sort-col-created` - table column sort headers
+- `#sort-select`, `#sort-dir-btn` - cards view sort selector and direction toggle
+- `#filter-all`, `#filter-keys`, `#filter-secrets` - segmented secrets filter (when secrets enabled)
+- `input[name="search"]` (`#search-input`) - search input (300ms debounce)
 
 **ZK Encryption Indicators:**
 - `.zk-lock-icon` - green shield icon in table/card row (svg)

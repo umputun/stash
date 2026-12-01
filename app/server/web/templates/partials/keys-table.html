@@ -2,21 +2,21 @@
 <div id="secrets-filter-group"{{if .OOB}} hx-swap-oob="outerHTML"{{end}} class="segmented" role="group" aria-label="Key scope">
     <button type="button" id="filter-all" class="seg-btn{{if eq .SecretsFilter.String "all"}} active{{end}}"
             aria-pressed="{{if eq .SecretsFilter.String "all"}}true{{else}}false{{end}}"
-            hx-get="{{.BaseURL}}/web/keys?filter=all"
+            hx-post="{{.BaseURL}}/web/secrets-filter?filter=all"
             hx-target="#keys-table"
             hx-swap="innerHTML"
             hx-sync="this:drop"
             hx-include="#search-input, #list-sort, #list-dir">All</button>
     <button type="button" id="filter-keys" class="seg-btn{{if eq .SecretsFilter.String "keysonly"}} active{{end}}"
             aria-pressed="{{if eq .SecretsFilter.String "keysonly"}}true{{else}}false{{end}}"
-            hx-get="{{.BaseURL}}/web/keys?filter=keysonly"
+            hx-post="{{.BaseURL}}/web/secrets-filter?filter=keysonly"
             hx-target="#keys-table"
             hx-swap="innerHTML"
             hx-sync="this:drop"
             hx-include="#search-input, #list-sort, #list-dir">Keys</button>
     <button type="button" id="filter-secrets" class="seg-btn{{if eq .SecretsFilter.String "secretsonly"}} active{{end}}"
             aria-pressed="{{if eq .SecretsFilter.String "secretsonly"}}true{{else}}false{{end}}"
-            hx-get="{{.BaseURL}}/web/keys?filter=secretsonly"
+            hx-post="{{.BaseURL}}/web/secrets-filter?filter=secretsonly"
             hx-target="#keys-table"
             hx-swap="innerHTML"
             hx-sync="this:drop"
@@ -28,7 +28,7 @@
 <div id="cards-sort-control"{{if .OOB}} hx-swap-oob="outerHTML"{{end}} class="sort-control{{if ne .ViewMode.String "cards"}} sort-control-table-hide{{end}}">
     <label for="sort-select">Sort</label>
     <select id="sort-select" name="sort" class="sort-select" aria-label="Sort by"
-            hx-get="{{.BaseURL}}/web/keys"
+            hx-post="{{.BaseURL}}/web/sort"
             hx-target="#keys-table"
             hx-swap="innerHTML"
             hx-sync="this:drop"
@@ -41,7 +41,7 @@
     <button type="button" id="sort-dir-btn" class="sort-dir-btn"
             title="Sort direction: {{if eq .SortDir "asc"}}ascending{{else}}descending{{end}} (click to reverse)"
             aria-label="Sort direction: {{if eq .SortDir "asc"}}ascending{{else}}descending{{end}}, reverse sort order"
-            hx-get="{{.BaseURL}}/web/keys?sort={{.SortMode.String}}&dir={{flipSortDir .SortDir}}"
+            hx-post="{{.BaseURL}}/web/sort?sort={{.SortMode.String}}&dir={{flipSortDir .SortDir}}"
             hx-target="#keys-table"
             hx-swap="innerHTML"
             hx-sync="this:drop"
@@ -87,11 +87,11 @@
          hx-swap="innerHTML"
          hx-trigger="click[!event.target.closest('button, a')]">
         <div class="key-card-header">
-            <a href="{{$.BaseURL}}/web/keys/view/{{.Key | urlEncode}}" class="key-link key-card-name"
-               title="{{.Key}}"
-               hx-get="{{$.BaseURL}}/web/keys/view/{{.Key | urlEncode}}"
-               hx-target="#modal-content"
-               hx-swap="innerHTML"><span class="key-text"><span class="key-prefix">{{keyPrefix .Key}}</span><span class="key-leaf">{{keyLeaf .Key}}</span></span>{{if .Secret}}<svg class="lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Secret"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>{{end}}{{if .ZKEncrypted}}<svg class="zk-lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Zero-Knowledge Encrypted"><title>Zero-Knowledge Encrypted</title><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>{{end}}</a>
+            <button type="button" class="key-link key-card-name"
+                    title="{{.Key}}"
+                    hx-get="{{$.BaseURL}}/web/keys/view/{{.Key | urlEncode}}"
+                    hx-target="#modal-content"
+                    hx-swap="innerHTML"><span class="key-text"><span class="key-prefix">{{keyPrefix .Key}}</span><span class="key-leaf">{{keyLeaf .Key}}</span></span>{{if .Secret}}<svg class="lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Secret"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>{{end}}{{if .ZKEncrypted}}<svg class="zk-lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Zero-Knowledge Encrypted"><title>Zero-Knowledge Encrypted</title><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>{{end}}</button>
             <span class="format-badge">{{if .Format}}{{.Format}}{{else}}text{{end}}</span>
         </div>
         <div class="key-card-meta">
@@ -119,7 +119,7 @@
         <tr>
             <th class="col-key-name col-sortable" aria-sort="{{ariaSort "key" .SortMode .SortDir}}">
                 <button type="button" id="sort-col-key" class="th-sort{{if eq .SortMode.String "key"}} sorted{{end}}"
-                        hx-get="{{.BaseURL}}/web/keys?sort=key&dir={{nextSortDir "key" .SortMode .SortDir}}"
+                        hx-post="{{.BaseURL}}/web/sort?sort=key&dir={{nextSortDir "key" .SortMode .SortDir}}"
                         hx-target="#keys-table"
                         hx-swap="innerHTML"
                         hx-sync="this:drop"
@@ -128,7 +128,7 @@
             <th class="col-key-format">Format</th>
             <th class="col-key-size col-sortable" aria-sort="{{ariaSort "size" .SortMode .SortDir}}">
                 <button type="button" id="sort-col-size" class="th-sort th-sort-right{{if eq .SortMode.String "size"}} sorted{{end}}"
-                        hx-get="{{.BaseURL}}/web/keys?sort=size&dir={{nextSortDir "size" .SortMode .SortDir}}"
+                        hx-post="{{.BaseURL}}/web/sort?sort=size&dir={{nextSortDir "size" .SortMode .SortDir}}"
                         hx-target="#keys-table"
                         hx-swap="innerHTML"
                         hx-sync="this:drop"
@@ -136,7 +136,7 @@
             </th>
             <th class="col-key-updated col-sortable" aria-sort="{{ariaSort "updated" .SortMode .SortDir}}">
                 <button type="button" id="sort-col-updated" class="th-sort{{if eq .SortMode.String "updated"}} sorted{{end}}"
-                        hx-get="{{.BaseURL}}/web/keys?sort=updated&dir={{nextSortDir "updated" .SortMode .SortDir}}"
+                        hx-post="{{.BaseURL}}/web/sort?sort=updated&dir={{nextSortDir "updated" .SortMode .SortDir}}"
                         hx-target="#keys-table"
                         hx-swap="innerHTML"
                         hx-sync="this:drop"
@@ -144,7 +144,7 @@
             </th>
             <th class="col-key-created col-sortable" aria-sort="{{ariaSort "created" .SortMode .SortDir}}">
                 <button type="button" id="sort-col-created" class="th-sort{{if eq .SortMode.String "created"}} sorted{{end}}"
-                        hx-get="{{.BaseURL}}/web/keys?sort=created&dir={{nextSortDir "created" .SortMode .SortDir}}"
+                        hx-post="{{.BaseURL}}/web/sort?sort=created&dir={{nextSortDir "created" .SortMode .SortDir}}"
                         hx-target="#keys-table"
                         hx-swap="innerHTML"
                         hx-sync="this:drop"
@@ -161,11 +161,11 @@
             hx-swap="innerHTML"
             hx-trigger="click target:td:not(.actions-cell):not(.key-cell)">
             <td class="key-cell col-key-name">
-                <a href="{{$.BaseURL}}/web/keys/view/{{.Key | urlEncode}}" class="key-link"
-                   title="{{.Key}}"
-                   hx-get="{{$.BaseURL}}/web/keys/view/{{.Key | urlEncode}}"
-                   hx-target="#modal-content"
-                   hx-swap="innerHTML"><span class="key-text"><span class="key-prefix">{{keyPrefix .Key}}</span><span class="key-leaf">{{keyLeaf .Key}}</span></span>{{if .Secret}}<svg class="lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Secret"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>{{end}}{{if .ZKEncrypted}}<svg class="zk-lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Zero-Knowledge Encrypted"><title>Zero-Knowledge Encrypted</title><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>{{end}}</a>
+                <button type="button" class="key-link"
+                        title="{{.Key}}"
+                        hx-get="{{$.BaseURL}}/web/keys/view/{{.Key | urlEncode}}"
+                        hx-target="#modal-content"
+                        hx-swap="innerHTML"><span class="key-text"><span class="key-prefix">{{keyPrefix .Key}}</span><span class="key-leaf">{{keyLeaf .Key}}</span></span>{{if .Secret}}<svg class="lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Secret"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>{{end}}{{if .ZKEncrypted}}<svg class="zk-lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Zero-Knowledge Encrypted"><title>Zero-Knowledge Encrypted</title><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>{{end}}</button>
             </td>
             <td class="format-cell col-key-format"><span class="format-badge">{{if .Format}}{{.Format}}{{else}}text{{end}}</span></td>
             <td class="size-cell col-key-size">{{.Size | formatSize}}</td>

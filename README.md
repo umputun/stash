@@ -822,9 +822,10 @@ Returns `pong` with status 200.
 
 Access the web interface at `http://localhost:8080/`. Features:
 
-- Card and table view modes with size and timestamps
-- Search keys by name
-- View, create, edit, and delete keys
+- Card and table view modes with format badges, size, and timestamps
+- Clickable sortable table columns (Key, Size, Updated, Created) with ascending/descending order, plus sort controls in card view
+- Search keys by name and filter by All / Keys / Secrets, with search, sort, filter, and page kept in the URL
+- View, create, and edit keys in a slide-over drawer, with delete confirmation
 - Syntax highlighting for json, yaml, xml, toml, ini, hcl, shell formats (selectable via dropdown)
 - Format validation for json, yaml, xml, toml, ini, hcl (with option to submit anyway if invalid)
 - Binary value display (base64 encoded)
