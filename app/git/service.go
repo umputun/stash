@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ type Storer interface {
 	Pull() error
 	Push() error
 	PushContext(ctx context.Context) error
+	FastForward(ctx context.Context) error
 	History(key string, limit int) ([]HistoryEntry, error)
 	GetRevision(key string, rev string) ([]byte, string, error)
 }
@@ -28,10 +30,15 @@ type Storer interface {
 // wait this long while a remote does not answer.
 const pushTimeout = 10 * time.Second
 
+// FetchTimeout bounds one fetch from the remote before a commit or the startup sync. It starts before
+// the wait for a push in progress to release the store lock, so a slow push can use it up. A write
+// waits for it under the service lock, so it is kept short.
+const FetchTimeout = 3 * time.Second
+
 // ServiceOpts configures when Service pushes to the remote.
 type ServiceOpts struct {
 	PushSync     bool          // pull and push inline after each commit (--git.push)
-	PushInterval time.Duration // when > 0, push in the background on each commit and on this interval; PushSync is ignored
+	PushInterval time.Duration // when > 0, fast-forward from the remote before each commit and push in the background on each commit and on this interval; PushSync is ignored
 }
 
 // Service wraps Store and provides orchestrated git operations.
@@ -135,6 +142,9 @@ func (s *Service) recordLocked(write func() (CommitRequest, error)) (bool, error
 	if err != nil {
 		return false, err
 	}
+	if s.opts.PushInterval > 0 {
+		s.fastForward()
+	}
 
 	var gitErr error
 	switch req.Operation {
@@ -148,6 +158,21 @@ func (s *Service) recordLocked(write func() (CommitRequest, error)) (bool, error
 		return false, nil
 	}
 	return true, nil
+}
+
+// fastForward runs before each commit so a writer that took over from another instance commits on
+// top of the history that instance pushed.
+func (s *Service) fastForward() {
+	ctx, cancel := context.WithTimeout(context.Background(), FetchTimeout)
+	defer cancel()
+	err := s.store.FastForward(ctx)
+	if errors.Is(err, ErrDiverged) {
+		log.Printf("[ERROR] git branch diverged from the remote, commits stay unpushed until resolved: %v", err)
+		return
+	}
+	if err != nil {
+		log.Printf("[WARN] git fast-forward failed: %v", err)
+	}
 }
 
 // pullAndPush pulls from remote, then pushes local commits.

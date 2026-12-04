@@ -237,7 +237,7 @@ POST   /logout                   # clear session, redirect to login
 - Git writes: handlers call `GitService.Record(fn)`; fn does the DB write and returns the commit request, so DB and git record writes in the same order
 - Git history: commits are matched by the `key:` line in the message (format-only changes are empty commits); `storedKey` maps a key to the identity of its cleaned file path
 - Git keys: `validateKey` prechecks go-git's path rules (control chars, `..`, and empty/`.`/`.git` directory parts rejected; HFS/NTFS look-alikes are left to go-git); such keys stay DB-only
-- Git `--git.url`: clone when missing, reset to local branch head on open, startup `Store.Sync` from the uncached DB, background push via `Service.Run` (10s per attempt; `serve` stops the worker after the HTTP drain, then its final pending push runs); single writer per branch
+- Git `--git.url`: clone when missing, reset to local branch head on open, `Store.FastForward` (3s fetch, fast-forward only; ahead kept, diverged reported, never forced) before startup `Store.Sync` from the uncached DB and in `Service.Record` after the DB write, background push via `Service.Run` (10s per attempt; `serve` stops the worker after the HTTP drain, then its final pending push runs); one writer at a time per branch, the writer role can move between instances sharing the DB
 - E2E: `waitVisible` also waits for HTMX settle; a click on a just-swapped element before settle sends no request
 - Auth: YAML config file with users (web UI) and tokens (API), both use prefix-based ACL
 - Auth flow: username+password login creates session, session tracks username for permission checks
