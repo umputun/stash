@@ -239,6 +239,7 @@ POST   /logout                   # clear session, redirect to login
 - Git keys: `validateKey` prechecks go-git's path rules (control chars, `..`, and empty/`.`/`.git` directory parts rejected; HFS/NTFS look-alikes are left to go-git); such keys stay DB-only
 - Git `--git.url`: clone when missing, reset to local branch head on open, `Store.FastForward` (3s fetch, fast-forward only; ahead kept, diverged reported, never forced) before startup `Store.Sync` from the uncached DB and in `Service.Record` after the DB write, background push via `Service.Run` (10s per attempt; `serve` stops the worker after the HTTP drain, then its final pending push runs); one writer at a time per branch, the writer role can move between instances sharing the DB
 - E2E: `waitVisible` also waits for HTMX settle; a click on a just-swapped element before settle sends no request
+- SSE tests: stash adds topics to `Service.subs` before go-sse's dispatcher registers them. Publish matching probe events until the subscriber flushes
 - Auth: YAML config file with users (web UI) and tokens (API), both use prefix-based ACL
 - Auth flow: username+password login creates session, session tracks username for permission checks
 - Sessions: stored in database (sessions table), persist across server restarts, background cleanup of expired sessions
