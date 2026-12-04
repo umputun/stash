@@ -657,22 +657,22 @@ func (s *Store) FastForward(ctx context.Context) error {
 // history, or holds a commit without a valid key line, returns ErrDiverged with nothing changed;
 // other failures try to reset the branch to its original tip.
 func (s *Store) replayLocked(local, remote *object.Commit) error {
+	bases, err := local.MergeBase(remote)
+	if err != nil {
+		return fmt.Errorf("failed to compare with the remote branch: %w", err)
+	}
+	if len(bases) == 0 {
+		return fmt.Errorf("%w: local %s, remote %s", ErrDiverged, local.Hash, remote.Hash)
+	}
 	var pending []*object.Commit // newest first
-	for c := local; ; {
-		isBase, err := c.IsAncestor(remote)
-		if err != nil {
-			return fmt.Errorf("failed to compare with the remote branch: %w", err)
-		}
-		if isBase {
-			break
-		}
+	for c := local; c.Hash != bases[0].Hash; {
 		if c.NumParents() != 1 || s.validateKey(s.parseKeyFromCommit(c.Message)) != nil {
 			return fmt.Errorf("%w: local %s, remote %s", ErrDiverged, local.Hash, remote.Hash)
 		}
 		pending = append(pending, c)
-		parent, err := c.Parent(0)
-		if err != nil {
-			return fmt.Errorf("failed to read parent of %s: %w", c.Hash, err)
+		parent, parentErr := c.Parent(0)
+		if parentErr != nil {
+			return fmt.Errorf("failed to read parent of %s: %w", c.Hash, parentErr)
 		}
 		c = parent
 	}

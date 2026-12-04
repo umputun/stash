@@ -232,15 +232,12 @@ func TestService_Run(t *testing.T) {
 
 	t.Run("failed startup push is retried on a tick with no writes, idle ticks do not push", func(t *testing.T) {
 		var calls atomic.Int32
-		st := &mocks.StorerMock{
-			PushContextFunc: func(context.Context) error {
-				if calls.Add(1) == 1 {
-					return errors.New("remote unreachable")
-				}
-				return nil
-			},
-			FastForwardFunc: func(context.Context) error { return errors.New("failed to fetch: remote unreachable") },
-		}
+		st := &mocks.StorerMock{PushContextFunc: func(context.Context) error {
+			if calls.Add(1) == 1 {
+				return errors.New("remote unreachable")
+			}
+			return nil
+		}}
 		s := git.NewService(st, git.ServiceOpts{PushInterval: 20 * time.Millisecond})
 		cancel, done := startRun(t, s)
 		defer func() { cancel(); <-done }()
@@ -248,7 +245,7 @@ func TestService_Run(t *testing.T) {
 		require.Eventually(t, func() bool { return calls.Load() == 2 }, time.Second, 5*time.Millisecond)
 		time.Sleep(100 * time.Millisecond)
 		assert.Equal(t, int32(2), calls.Load())
-		assert.Len(t, st.FastForwardCalls(), 1)
+		assert.Empty(t, st.FastForwardCalls())
 	})
 
 	t.Run("commit triggers a push without inline pull", func(t *testing.T) {
@@ -294,16 +291,11 @@ func TestService_Run(t *testing.T) {
 	})
 
 	t.Run("cancel makes one final push and run returns after it", func(t *testing.T) {
-		var calls, ffCalls atomic.Int32
+		var calls atomic.Int32
 		finalStarted, release := make(chan struct{}), make(chan struct{})
 		st := &mocks.StorerMock{
-			CommitFunc: func(req git.CommitRequest) error { return nil },
-			FastForwardFunc: func(context.Context) error {
-				if ffCalls.Add(1) == 1 {
-					return nil
-				}
-				return errors.New("failed to fetch: remote unreachable")
-			},
+			CommitFunc:      func(req git.CommitRequest) error { return nil },
+			FastForwardFunc: func(context.Context) error { return nil },
 			PushContextFunc: func(ctx context.Context) error {
 				switch calls.Add(1) {
 				case 1:

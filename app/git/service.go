@@ -114,14 +114,14 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-// push pushes the branch, and after a failed attempt fetches and moves the local commits onto the
-// remote tip before trying again, up to pushAttempts times; another instance writing to the branch
-// makes a push fail this way. Leaves the push pending when every attempt fails or the fetch fails.
+// push pushes the branch. A push rejected because another instance moved the remote branch is
+// followed by a fast-forward, which replays the local commits on the new tip, and another push, up
+// to pushAttempts pushes. Leaves the push pending when it fails.
 func (s *Service) push() {
 	s.pending.Store(false)
 	var err error
 	for i := range pushAttempts {
-		if i > 0 && s.fastForward() != nil {
+		if i > 0 && (!s.isRejected(err) || s.fastForward() != nil) {
 			break
 		}
 		if err = s.pushOnce(); err == nil {

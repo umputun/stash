@@ -522,6 +522,50 @@ func TestStore_FastForward(t *testing.T) {
 		assert.Equal(t, "B", string(hist[1].Value))
 	})
 
+	t.Run("replay keeps a secret's stored bytes and the author time", func(t *testing.T) {
+		bare := seedRemote(t, map[string]string{"k1": "1"})
+		crypto, err := kvstore.NewCrypto([]byte("master-key-0123456789"))
+		require.NoError(t, err)
+		secretClone := func() *Store {
+			st, newErr := New(Config{Path: filepath.Join(t.TempDir(), ".history"), URL: bare, Encryptor: crypto})
+			require.NoError(t, newErr)
+			return st
+		}
+		a, b := secretClone(), secretClone()
+		set(t, a, "k2")
+		require.NoError(t, a.Push())
+		require.NoError(t, b.Commit(CommitRequest{Key: "secrets/s", Value: []byte("pw"), Operation: "create", Author: DefaultAuthor()}))
+		head, err := b.repo.Head()
+		require.NoError(t, err)
+		orig, err := b.repo.CommitObject(head.Hash())
+		require.NoError(t, err)
+		wt, err := b.repo.Worktree()
+		require.NoError(t, err)
+		past := &object.Signature{Name: "bob", Email: "bob@example.com", When: time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)}
+		_, err = wt.Commit(orig.Message, &git.CommitOptions{Amend: true, Author: past, Committer: past})
+		require.NoError(t, err)
+		storedBlob := func(st *Store) (string, time.Time) {
+			head, err := st.repo.Head()
+			require.NoError(t, err)
+			c, err := st.repo.CommitObject(head.Hash())
+			require.NoError(t, err)
+			f, err := c.File("secrets/s.val")
+			require.NoError(t, err)
+			content, err := f.Contents()
+			require.NoError(t, err)
+			return content, c.Author.When
+		}
+		wantBlob, wantWhen := storedBlob(b)
+		require.True(t, strings.HasPrefix(wantBlob, encPrefix))
+
+		require.NoError(t, b.FastForward(t.Context()))
+		require.NoError(t, b.Push())
+		gotBlob, gotWhen := storedBlob(secretClone())
+		assert.Equal(t, wantBlob, gotBlob)
+		assert.True(t, past.When.Equal(wantWhen), "amended author time %v", wantWhen)
+		assert.True(t, wantWhen.Equal(gotWhen), "author time %v, want %v", gotWhen, wantWhen)
+	})
+
 	t.Run("replayed delete of a key the remote already removed keeps its commit", func(t *testing.T) {
 		bare := seedRemote(t, map[string]string{"k1": "1"})
 		a, b := clone(t, bare), clone(t, bare)
