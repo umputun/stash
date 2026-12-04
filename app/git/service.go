@@ -30,8 +30,9 @@ type Storer interface {
 // wait this long while a remote does not answer.
 const pushTimeout = 10 * time.Second
 
-// FetchTimeout bounds one fetch from the remote before a commit or the startup sync. A write waits
-// for it under the service lock, so it is kept short.
+// FetchTimeout bounds one fetch from the remote before a commit or the startup sync. It starts before
+// the wait for a push in progress to release the store lock, so a slow push can use it up. A write
+// waits for it under the service lock, so it is kept short.
 const FetchTimeout = 3 * time.Second
 
 // ServiceOpts configures when Service pushes to the remote.
