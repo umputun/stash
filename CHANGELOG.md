@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.22.1] - 2026-12-04
+
+### Fixed
+- Pushes were rejected after an idle `--git.url` instance took over the writer role on a shared database. Stash now fetches before the startup sync and before each git commit, then fast-forwards if the local copy is behind. If the histories diverge, stash logs an error and keeps the local commits without force-pushing (#168)
+  - Each successful KV write waits for a fetch with a 3-second deadline. That deadline starts before waiting for a push in progress, and the write can wait longer. If the remote is unreachable, writes still succeed and an instance with an existing local copy can start, with a warning logged
+  - The README section "Remote as the History Home" lists the conditions for moving the writer role and how to recover a diverged copy
+
 ## [0.22.0] - 2026-12-01
 
 ### Added
