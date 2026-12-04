@@ -270,10 +270,10 @@ func TestService_Shutdown_WaitsForBlockedFlush(t *testing.T) {
 		svc.ServeHTTP(w, req)
 		close(served)
 	}()
+	// go-sse adds the subscriber to its dispatcher after onSession, so an event sent before that is dropped
 	require.Eventually(t, func() bool {
-		svc.mu.RLock()
-		defer svc.mu.RUnlock()
-		return len(svc.subs) == 1
+		svc.Publish("k", enum.AuditActionCreate)
+		return w.flushes.Load() > 0
 	}, time.Second, 10*time.Millisecond)
 
 	w.block.Store(true)
@@ -380,6 +380,7 @@ func TestService_Shutdown_WithActiveConnection(t *testing.T) {
 type blockingWriter struct {
 	header  http.Header
 	block   atomic.Bool
+	flushes atomic.Int32
 	entered chan struct{}
 	release chan struct{}
 }
@@ -389,6 +390,7 @@ func (w *blockingWriter) WriteHeader(int)             {}
 func (w *blockingWriter) Write(b []byte) (int, error) { return len(b), nil }
 
 func (w *blockingWriter) Flush() {
+	w.flushes.Add(1)
 	if !w.block.Load() {
 		return
 	}
