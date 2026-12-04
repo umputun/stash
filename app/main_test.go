@@ -2994,7 +2994,7 @@ func TestRunServer_GitURLPushesInBackground(t *testing.T) {
 		assert.NotEqual(t, "sync", history[0].Operation)
 	})
 
-	t.Run("takeover while the remote is unreachable keeps serving and leaves the remote untouched", func(t *testing.T) {
+	t.Run("takeover while the remote is unreachable keeps serving and replays its commits once it is back", func(t *testing.T) {
 		bare := setup(t)
 		addr := "127.0.0.1:18508"
 		pathA, pathB := opts.Git.Path, filepath.Join(t.TempDir(), "b")
@@ -3012,11 +3012,6 @@ func TestRunServer_GitURLPushesInBackground(t *testing.T) {
 
 		require.NoError(t, runServerBriefly(t, addr, func() { put(t, addr, "app/k4", "v4") }))
 		all := remoteValues(t, bare)
-		assert.Equal(t, []string{"app/k1", "app/k2"}, slices.Sorted(maps.Keys(all)))
-
-		require.NoError(t, os.RemoveAll(pathB))
-		require.NoError(t, runServerBriefly(t, addr, nil))
-		all = remoteValues(t, bare)
 		assert.Equal(t, []string{"app/k1", "app/k2", "app/k3", "app/k4"}, slices.Sorted(maps.Keys(all)))
 	})
 

@@ -30,6 +30,9 @@ type Storer interface {
 // wait this long while a remote does not answer.
 const pushTimeout = 10 * time.Second
 
+// pushAttempts bounds the pushes in one round when the remote branch keeps moving.
+const pushAttempts = 3
+
 // FetchTimeout bounds one fetch from the remote before a commit or the startup sync. It starts before
 // the wait for a push in progress to release the store lock, so a slow push can use it up. A write
 // waits for it under the service lock, so it is kept short.
@@ -111,21 +114,35 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-// push makes one bounded push attempt and leaves the push pending when it fails.
+// push pushes the branch. A push rejected because another instance moved the remote branch is
+// followed by a fast-forward, which replays the local commits on the new tip, and another push, up
+// to pushAttempts pushes. Leaves the push pending when it fails.
 func (s *Service) push() {
 	s.pending.Store(false)
-	ctx, cancel := context.WithTimeout(context.Background(), pushTimeout)
-	defer cancel()
-	err := s.store.PushContext(ctx)
-	if err == nil {
-		return
+	var err error
+	for i := range pushAttempts {
+		if i > 0 && (!s.isRejected(err) || s.fastForward() != nil) {
+			break
+		}
+		if err = s.pushOnce(); err == nil {
+			return
+		}
 	}
 	s.pending.Store(true)
 	if s.isRejected(err) {
-		log.Printf("[ERROR] git push rejected, remote branch moved, another writer on the branch? %v", err)
+		log.Printf("[WARN] git push rejected, remote branch moved, will retry: %v", err)
 		return
 	}
 	log.Printf("[WARN] git push failed, will retry: %v", err)
+}
+
+func (s *Service) pushOnce() error {
+	ctx, cancel := context.WithTimeout(context.Background(), pushTimeout)
+	defer cancel()
+	if err := s.store.PushContext(ctx); err != nil {
+		return fmt.Errorf("push: %w", err)
+	}
+	return nil
 }
 
 // isRejected reports a non-fast-forward push; go-git has no sentinel error for it.
@@ -143,7 +160,7 @@ func (s *Service) recordLocked(write func() (CommitRequest, error)) (bool, error
 		return false, err
 	}
 	if s.opts.PushInterval > 0 {
-		s.fastForward()
+		_ = s.fastForward()
 	}
 
 	var gitErr error
@@ -160,19 +177,21 @@ func (s *Service) recordLocked(write func() (CommitRequest, error)) (bool, error
 	return true, nil
 }
 
-// fastForward runs before each commit so a writer that took over from another instance commits on
-// top of the history that instance pushed.
-func (s *Service) fastForward() {
+// fastForward runs before each commit and between push attempts, so commits and pushes continue
+// the history other instances pushed.
+func (s *Service) fastForward() error {
 	ctx, cancel := context.WithTimeout(context.Background(), FetchTimeout)
 	defer cancel()
 	err := s.store.FastForward(ctx)
+	if err == nil {
+		return nil
+	}
 	if errors.Is(err, ErrDiverged) {
 		log.Printf("[ERROR] git branch diverged from the remote, commits stay unpushed until resolved: %v", err)
-		return
-	}
-	if err != nil {
+	} else {
 		log.Printf("[WARN] git fast-forward failed: %v", err)
 	}
+	return fmt.Errorf("fast-forward: %w", err)
 }
 
 // pullAndPush pulls from remote, then pushes local commits.

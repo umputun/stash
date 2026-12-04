@@ -245,6 +245,7 @@ func TestService_Run(t *testing.T) {
 		require.Eventually(t, func() bool { return calls.Load() == 2 }, time.Second, 5*time.Millisecond)
 		time.Sleep(100 * time.Millisecond)
 		assert.Equal(t, int32(2), calls.Load())
+		assert.Empty(t, st.FastForwardCalls())
 	})
 
 	t.Run("commit triggers a push without inline pull", func(t *testing.T) {
@@ -264,23 +265,29 @@ func TestService_Run(t *testing.T) {
 		assert.Empty(t, st.PushCalls())
 	})
 
-	t.Run("rejected push is logged as an error and retried, never forced", func(t *testing.T) {
+	t.Run("rejected push fast-forwards and retries within the round, then stays pending", func(t *testing.T) {
 		buf := &syncBuffer{}
 		lgr.Setup(lgr.Out(buf), lgr.Err(buf))
 		t.Cleanup(func() { lgr.Setup(lgr.Out(os.Stdout), lgr.Err(os.Stderr)) })
 
 		var calls atomic.Int32
-		st := &mocks.StorerMock{PushContextFunc: func(context.Context) error {
-			calls.Add(1)
-			return fmt.Errorf("failed to push: %w", errors.New("non-fast-forward update: refs/heads/master"))
-		}}
-		s := git.NewService(st, git.ServiceOpts{PushInterval: 20 * time.Millisecond})
+		st := &mocks.StorerMock{
+			PushContextFunc: func(context.Context) error {
+				calls.Add(1)
+				return fmt.Errorf("failed to push: %w", errors.New("non-fast-forward update: refs/heads/master"))
+			},
+			FastForwardFunc: func(context.Context) error { return nil },
+		}
+		s := git.NewService(st, git.ServiceOpts{PushInterval: time.Hour})
 		cancel, done := startRun(t, s)
-		require.Eventually(t, func() bool { return calls.Load() >= 2 }, time.Second, 5*time.Millisecond)
+		require.Eventually(t, func() bool { return calls.Load() == 3 }, time.Second, 5*time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
+		assert.Equal(t, int32(3), calls.Load())
+		assert.Len(t, st.FastForwardCalls(), 2)
+		assert.Contains(t, buf.String(), "WARN  git push rejected, remote branch moved, will retry")
 		cancel()
 		<-done
-		assert.Contains(t, buf.String(), "ERROR")
-		assert.Contains(t, buf.String(), "remote branch moved")
+		assert.Equal(t, int32(6), calls.Load(), "the pending push is retried once more on shutdown")
 	})
 
 	t.Run("cancel makes one final push and run returns after it", func(t *testing.T) {
@@ -443,11 +450,7 @@ func TestService_Record_WriterTakeover(t *testing.T) {
 		assert.Equal(t, []string{"k1", "k2", "k3"}, remoteKeys(t, bare))
 	})
 
-	t.Run("diverged branch is reported and never forced", func(t *testing.T) {
-		buf := &syncBuffer{}
-		lgr.Setup(lgr.Out(buf), lgr.Err(buf))
-		t.Cleanup(func() { lgr.Setup(lgr.Out(os.Stdout), lgr.Err(os.Stderr)) })
-
+	t.Run("diverged branch is replayed on the remote tip before the next commit", func(t *testing.T) {
 		bare := newBare(t)
 		stA, svcA := newInstance(t, bare)
 		record(t, svcA, "k1")
@@ -458,12 +461,24 @@ func TestService_Record_WriterTakeover(t *testing.T) {
 		require.NoError(t, stA.PushContext(t.Context()))
 
 		record(t, svcB, "k3")
-		require.Error(t, stB.PushContext(t.Context()))
-		assert.Equal(t, []string{"k1", "k2"}, remoteKeys(t, bare))
-		assert.Contains(t, buf.String(), "diverged")
-		all, err := stB.ReadAll()
-		require.NoError(t, err)
-		assert.Equal(t, []string{"b-local", "k1", "k3"}, slices.Sorted(maps.Keys(all)))
+		require.NoError(t, stB.PushContext(t.Context()))
+		assert.Equal(t, []string{"b-local", "k1", "k2", "k3"}, remoteKeys(t, bare))
+	})
+
+	t.Run("rejected push is replayed and retried by the worker", func(t *testing.T) {
+		bare := newBare(t)
+		stA, svcA := newInstance(t, bare)
+		record(t, svcA, "k1")
+		require.NoError(t, stA.PushContext(t.Context()))
+		_, svcB := newInstance(t, bare)
+		record(t, svcA, "k2")
+		record(t, svcB, "k3")
+		require.NoError(t, stA.PushContext(t.Context()))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		svcB.Run(ctx)
+		assert.Equal(t, []string{"k1", "k2", "k3"}, remoteKeys(t, bare))
 	})
 }
 
