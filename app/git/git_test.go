@@ -5,9 +5,11 @@ import (
 	"crypto/ed25519"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -389,40 +391,7 @@ func TestStore_Push(t *testing.T) {
 
 	t.Run("push context gives up on an ssh remote that accepts and never answers", func(t *testing.T) {
 		// the dial deadline did not reach the ssh handshake, so a stalled remote held the store lock indefinitely
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		accepted := make(chan net.Conn, 4)
-		go func() {
-			for {
-				c, accErr := l.Accept()
-				if accErr != nil {
-					return
-				}
-				accepted <- c
-			}
-		}()
-		t.Cleanup(func() {
-			_ = l.Close()
-			for len(accepted) > 0 {
-				_ = (<-accepted).Close()
-			}
-		})
-
-		dir := t.TempDir()
-		knownHosts := filepath.Join(dir, "known_hosts")
-		require.NoError(t, os.WriteFile(knownHosts, nil, 0o600))
-		t.Setenv("SSH_KNOWN_HOSTS", knownHosts)
-		_, priv, err := ed25519.GenerateKey(nil)
-		require.NoError(t, err)
-		block, err := gossh.MarshalPrivateKey(priv, "")
-		require.NoError(t, err)
-		keyPath := filepath.Join(dir, "id_ed25519")
-		require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600))
-
-		st, err := New(Config{Path: filepath.Join(dir, ".history"), Remote: "origin", SSHKey: keyPath})
-		require.NoError(t, err)
-		_, err = st.repo.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{"ssh://stash@" + l.Addr().String() + "/repo.git"}})
-		require.NoError(t, err)
+		st, accepted := stalledSSHRemote(t)
 		require.NoError(t, st.Commit(CommitRequest{Key: "k", Value: []byte("v"), Operation: "set", Author: DefaultAuthor()}))
 
 		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
@@ -435,12 +404,7 @@ func TestStore_Push(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("push did not return after its deadline")
 		}
-		select {
-		case c := <-accepted:
-			accepted <- c
-		default:
-			t.Fatal("the remote never accepted a connection, so the push failed before reaching it")
-		}
+		assert.NotEmpty(t, accepted, "the remote never accepted a connection, so the push failed before reaching it")
 	})
 
 	t.Run("push context respects a canceled context", func(t *testing.T) {
@@ -452,6 +416,148 @@ func TestStore_Push(t *testing.T) {
 		cancel()
 		require.Error(t, st.PushContext(ctx))
 	})
+}
+
+func TestStore_FastForward(t *testing.T) {
+	set := func(t *testing.T, st *Store, key string) {
+		t.Helper()
+		require.NoError(t, st.Commit(CommitRequest{Key: key, Value: []byte("v-" + key), Operation: "set", Author: DefaultAuthor()}))
+	}
+	clone := func(t *testing.T, bare string) *Store {
+		t.Helper()
+		st, err := New(Config{Path: filepath.Join(t.TempDir(), ".history"), URL: bare})
+		require.NoError(t, err)
+		return st
+	}
+	keys := func(t *testing.T, st *Store) []string {
+		t.Helper()
+		all, err := st.ReadAll()
+		require.NoError(t, err)
+		return slices.Sorted(maps.Keys(all))
+	}
+
+	t.Run("no-op without remote", func(t *testing.T) {
+		st, err := New(Config{Path: filepath.Join(t.TempDir(), ".history")})
+		require.NoError(t, err)
+		require.NoError(t, st.FastForward(t.Context()))
+	})
+
+	t.Run("empty remote leaves local commits alone", func(t *testing.T) {
+		st := clone(t, seedRemote(t, nil))
+		set(t, st, "k")
+		require.NoError(t, st.FastForward(t.Context()))
+		assert.Equal(t, []string{"k"}, keys(t, st))
+	})
+
+	t.Run("behind moves branch, index and worktree to the remote tip", func(t *testing.T) {
+		bare := seedRemote(t, map[string]string{"k1": "1"})
+		a, b := clone(t, bare), clone(t, bare)
+		set(t, a, "k2")
+		require.NoError(t, a.Push())
+
+		require.NoError(t, b.FastForward(t.Context()))
+		assert.Equal(t, []string{"k1", "k2"}, keys(t, b))
+		content, err := os.ReadFile(filepath.Join(b.cfg.Path, "k2.val"))
+		require.NoError(t, err)
+		assert.Equal(t, "v-k2", string(content))
+		set(t, b, "k3")
+		require.NoError(t, b.Push())
+		assert.Equal(t, []string{"k1", "k2", "k3"}, keys(t, clone(t, bare)))
+	})
+
+	t.Run("up to date and ahead keep the local head", func(t *testing.T) {
+		st := clone(t, seedRemote(t, map[string]string{"k1": "1"}))
+		require.NoError(t, st.FastForward(t.Context()))
+		set(t, st, "k2")
+		head, err := st.Head()
+		require.NoError(t, err)
+		require.NoError(t, st.FastForward(t.Context()))
+		after, err := st.Head()
+		require.NoError(t, err)
+		assert.Equal(t, head, after)
+	})
+
+	t.Run("diverged returns ErrDiverged and changes nothing", func(t *testing.T) {
+		bare := seedRemote(t, map[string]string{"k1": "1"})
+		a, b := clone(t, bare), clone(t, bare)
+		set(t, a, "k2")
+		require.NoError(t, a.Push())
+		set(t, b, "k3")
+		head, err := b.Head()
+		require.NoError(t, err)
+
+		require.ErrorIs(t, b.FastForward(t.Context()), ErrDiverged)
+		after, err := b.Head()
+		require.NoError(t, err)
+		assert.Equal(t, head, after)
+		assert.Equal(t, []string{"k1", "k3"}, keys(t, b))
+	})
+
+	t.Run("unreachable remote returns an error and changes nothing", func(t *testing.T) {
+		bare := seedRemote(t, map[string]string{"k1": "1"})
+		st := clone(t, bare)
+		set(t, st, "k2")
+		require.NoError(t, os.RemoveAll(bare))
+		err := st.FastForward(t.Context())
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrDiverged)
+		assert.Equal(t, []string{"k1", "k2"}, keys(t, st))
+	})
+
+	t.Run("gives up on an ssh remote that accepts and never answers", func(t *testing.T) {
+		st, accepted := stalledSSHRemote(t)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- st.FastForward(ctx) }()
+		select {
+		case ffErr := <-done:
+			require.Error(t, ffErr)
+		case <-time.After(3 * time.Second):
+			t.Fatal("fast-forward did not return after its deadline")
+		}
+		assert.NotEmpty(t, accepted, "the remote never accepted a connection, so the fetch failed before reaching it")
+	})
+}
+
+func stalledSSHRemote(t *testing.T) (*Store, chan net.Conn) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, accErr := l.Accept()
+			if accErr != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	t.Cleanup(func() {
+		_ = l.Close()
+		for len(accepted) > 0 {
+			_ = (<-accepted).Close()
+		}
+	})
+
+	dir := t.TempDir()
+	knownHosts := filepath.Join(dir, "known_hosts")
+	require.NoError(t, os.WriteFile(knownHosts, nil, 0o600))
+	t.Setenv("SSH_KNOWN_HOSTS", knownHosts)
+	_, priv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	block, err := gossh.MarshalPrivateKey(priv, "")
+	require.NoError(t, err)
+	keyPath := filepath.Join(dir, "id_ed25519")
+	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600))
+
+	st, err := New(Config{Path: filepath.Join(dir, ".history"), Remote: "origin", SSHKey: keyPath})
+	require.NoError(t, err)
+	_, err = st.repo.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{"ssh://stash@" + l.Addr().String() + "/repo.git"}})
+	require.NoError(t, err)
+	return st, accepted
 }
 
 func TestStore_Pull(t *testing.T) {

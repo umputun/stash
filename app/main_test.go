@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -21,9 +22,11 @@ import (
 
 	gogit "github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
+	"github.com/go-pkgz/lgr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/umputun/stash/app/enum"
 	"github.com/umputun/stash/app/git"
 	"github.com/umputun/stash/app/store"
 	"github.com/umputun/stash/lib/stash"
@@ -704,13 +707,91 @@ func TestRun_InvalidAuthFileSchema(t *testing.T) {
 }
 
 func TestSignals(t *testing.T) {
-	_, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// verify signals() doesn't panic
-	require.NotPanics(t, func() {
-		signals(cancel)
-	})
+	require.NotPanics(t, func() { signals(cancel) })
+	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGTERM))
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("SIGTERM did not cancel the context")
+	}
+}
+
+func TestInitSecretsEncryptor(t *testing.T) {
+	enc, err := initSecretsEncryptor("")
+	require.NoError(t, err)
+	assert.Nil(t, enc)
+
+	_, err = initSecretsEncryptor("short")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "at least 16 characters")
+
+	enc, err = initSecretsEncryptor("a-secrets-key-of-16+")
+	require.NoError(t, err)
+	assert.NotNil(t, enc)
+}
+
+func TestRunServer_StartupErrors(t *testing.T) {
+	tmpDir := t.TempDir()
+	notDir := filepath.Join(tmpDir, "file")
+	require.NoError(t, os.WriteFile(notDir, nil, 0o600))
+	defer func() {
+		opts.Server.BaseURL, opts.Secrets.Key, opts.Git.Enabled, opts.Git.Path = "", "", false, ""
+	}()
+
+	tests := []struct {
+		name    string
+		setup   func()
+		wantErr string
+	}{
+		{name: "base url without leading slash", setup: func() { opts.Server.BaseURL = "stash" }, wantErr: "invalid base URL"},
+		{name: "short secrets key", setup: func() { opts.Secrets.Key = "short" }, wantErr: "at least 16 characters"},
+		{name: "git path that cannot hold a repository", setup: func() { opts.Git.Enabled, opts.Git.Path = true, filepath.Join(notDir, "history") },
+			wantErr: "failed to initialize git store"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts.DB = filepath.Join(t.TempDir(), "test.db")
+			opts.Server.BaseURL, opts.Secrets.Key, opts.Git.Enabled, opts.Git.URL = "", "", false, ""
+			tc.setup()
+			err := runServer(t.Context())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestStartAuditCleanup(t *testing.T) {
+	db, err := store.New(filepath.Join(t.TempDir(), "audit.db"))
+	require.NoError(t, err)
+	defer db.Close()
+	entry := store.AuditEntry{Timestamp: time.Now().Add(-48 * time.Hour), Action: enum.AuditActionRead, Key: "old",
+		Actor: "user", ActorType: enum.ActorTypeUser, Result: enum.AuditResultSuccess}
+	require.NoError(t, db.LogAudit(t.Context(), entry))
+	entry.Timestamp, entry.Key = time.Now(), "recent"
+	require.NoError(t, db.LogAudit(t.Context(), entry))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	startAuditCleanup(ctx, db, 24*time.Hour)
+	require.Eventually(t, func() bool {
+		entries, _, qErr := db.QueryAudit(t.Context(), store.AuditQuery{})
+		return qErr == nil && len(entries) == 1 && entries[0].Key == "recent"
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestCleanupAudit_StoreFailureIsLogged(t *testing.T) {
+	db, err := store.New(filepath.Join(t.TempDir(), "audit.db"))
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	buf := &bytes.Buffer{}
+	lgr.Setup(lgr.Out(buf), lgr.Err(buf))
+	defer lgr.Setup(lgr.Out(os.Stdout), lgr.Err(os.Stderr))
+	cleanupAudit(t.Context(), db, time.Hour)
+	assert.Contains(t, buf.String(), "audit cleanup failed")
 }
 
 func TestSighupHandler(t *testing.T) {
@@ -2889,6 +2970,54 @@ func TestRunServer_GitURLPushesInBackground(t *testing.T) {
 		require.NoError(t, runServerBriefly(t, "127.0.0.1:18497", nil))
 		require.NoError(t, os.RemoveAll(bare))
 		require.NoError(t, runServerBriefly(t, "127.0.0.1:18497", nil))
+	})
+
+	t.Run("instance restarted on an old checkout takes over without losing history", func(t *testing.T) {
+		bare := setup(t)
+		addr := "127.0.0.1:18507"
+		pathA, pathB := opts.Git.Path, filepath.Join(t.TempDir(), "b")
+		require.NoError(t, runServerBriefly(t, addr, func() { put(t, addr, "app/k1", "v1") }))
+		opts.Git.Path = pathB
+		require.NoError(t, runServerBriefly(t, addr, func() { put(t, addr, "app/k2", "v2") }))
+		opts.Git.Path = pathA
+		require.NoError(t, runServerBriefly(t, addr, func() { put(t, addr, "app/k3", "v3") }))
+
+		all := remoteValues(t, bare)
+		assert.Equal(t, []byte("v1"), all["app/k1"].Value)
+		assert.Equal(t, []byte("v2"), all["app/k2"].Value)
+		assert.Equal(t, []byte("v3"), all["app/k3"].Value)
+		gs, err := git.New(git.Config{Path: filepath.Join(t.TempDir(), "history"), URL: bare})
+		require.NoError(t, err)
+		history, err := gs.History("app/k2", 0)
+		require.NoError(t, err)
+		require.Len(t, history, 1)
+		assert.NotEqual(t, "sync", history[0].Operation)
+	})
+
+	t.Run("takeover while the remote is unreachable keeps serving and leaves the remote untouched", func(t *testing.T) {
+		bare := setup(t)
+		addr := "127.0.0.1:18508"
+		pathA, pathB := opts.Git.Path, filepath.Join(t.TempDir(), "b")
+		require.NoError(t, runServerBriefly(t, addr, func() { put(t, addr, "app/k1", "v1") }))
+		opts.Git.Path = pathB
+		require.NoError(t, runServerBriefly(t, addr, nil))
+		opts.Git.Path = pathA
+		require.NoError(t, runServerBriefly(t, addr, func() { put(t, addr, "app/k2", "v2") }))
+
+		away := bare + ".away"
+		require.NoError(t, os.Rename(bare, away))
+		opts.Git.Path = pathB
+		require.NoError(t, runServerBriefly(t, addr, func() { put(t, addr, "app/k3", "v3") }))
+		require.NoError(t, os.Rename(away, bare))
+
+		require.NoError(t, runServerBriefly(t, addr, func() { put(t, addr, "app/k4", "v4") }))
+		all := remoteValues(t, bare)
+		assert.Equal(t, []string{"app/k1", "app/k2"}, slices.Sorted(maps.Keys(all)))
+
+		require.NoError(t, os.RemoveAll(pathB))
+		require.NoError(t, runServerBriefly(t, addr, nil))
+		all = remoteValues(t, bare)
+		assert.Equal(t, []string{"app/k1", "app/k2", "app/k3", "app/k4"}, slices.Sorted(maps.Keys(all)))
 	})
 
 	t.Run("occupied port returns an error", func(t *testing.T) {

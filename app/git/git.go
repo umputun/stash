@@ -566,12 +566,7 @@ func (s *Store) PushContext(ctx context.Context) error {
 		RefSpecs: []config.RefSpec{
 			config.RefSpec(fmt.Sprintf("refs/heads/%s:refs/heads/%s", s.cfg.Branch, s.cfg.Branch)),
 		},
-	}
-	// go-git dials ssh and runs its handshake without the context, so a remote that accepts and
-	// never answers would hold s.mu forever; the deadline reaches the connection through a proxy dialer
-	if deadline, ok := ctx.Deadline(); ok && s.isSSH(remoteURL) {
-		registerDeadlineDialer.Do(func() { proxy.RegisterDialerType(deadlineScheme, newDeadlineDialer) })
-		opts.ProxyOptions = transport.ProxyOptions{URL: fmt.Sprintf("%s://push?deadline=%d", deadlineScheme, deadline.UnixNano())}
+		ProxyOptions: s.deadlineProxy(ctx, remoteURL),
 	}
 
 	err = s.repo.PushContext(ctx, opts)
@@ -581,13 +576,108 @@ func (s *Store) PushContext(ctx context.Context) error {
 	return nil
 }
 
+// ErrDiverged reports that the local branch and the remote branch each have commits the other lacks.
+var ErrDiverged = errors.New("local branch diverged from the remote branch")
+
+// FastForward fetches the branch from the remote and, when the local branch is behind it, moves the
+// branch, index and worktree to the remote tip. A local branch that is ahead, or a remote without
+// the branch, is left alone. A diverged branch is left alone too and returns ErrDiverged.
+func (s *Store) FastForward(ctx context.Context) error {
+	if s.cfg.Remote == "" {
+		return nil // no remote configured
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	remoteURL := s.remoteURL()
+	auth, err := s.auth(remoteURL)
+	if err != nil {
+		return err
+	}
+	branchRef := plumbing.NewBranchReferenceName(s.cfg.Branch)
+	trackingRef := plumbing.NewRemoteReferenceName(s.cfg.Remote, s.cfg.Branch)
+	err = s.repo.FetchContext(ctx, &git.FetchOptions{
+		RemoteName:   s.cfg.Remote,
+		Auth:         auth,
+		RefSpecs:     []config.RefSpec{config.RefSpec(fmt.Sprintf("+%s:%s", branchRef, trackingRef))},
+		ProxyOptions: s.deadlineProxy(ctx, remoteURL),
+	})
+	// go-git leaves the tracking ref as it was on these, so it says nothing about the remote
+	if errors.Is(err, transport.ErrEmptyRemoteRepository) || errors.Is(err, git.NoMatchingRefSpecError{}) {
+		return nil
+	}
+	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+		return fmt.Errorf("failed to fetch: %w", err)
+	}
+
+	local, err := s.branchCommit(branchRef)
+	if err != nil {
+		return err
+	}
+	remote, err := s.branchCommit(trackingRef)
+	if err != nil {
+		return err
+	}
+	if local.Hash == remote.Hash {
+		return nil
+	}
+	// IsAncestor walks back from its argument, so checking ahead first walks only the pending commits
+	ahead, err := remote.IsAncestor(local)
+	if err != nil {
+		return fmt.Errorf("failed to compare with the remote branch: %w", err)
+	}
+	if ahead {
+		return nil
+	}
+	behind, err := local.IsAncestor(remote)
+	if err != nil {
+		return fmt.Errorf("failed to compare with the remote branch: %w", err)
+	}
+	if behind {
+		wt, wtErr := s.repo.Worktree()
+		if wtErr != nil {
+			return fmt.Errorf("failed to get worktree: %w", wtErr)
+		}
+		if resetErr := wt.Reset(&git.ResetOptions{Commit: remote.Hash, Mode: git.HardReset}); resetErr != nil {
+			return fmt.Errorf("failed to fast-forward to %s: %w", remote.Hash, resetErr)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: local %s, remote %s", ErrDiverged, local.Hash, remote.Hash)
+}
+
+func (s *Store) branchCommit(ref plumbing.ReferenceName) (*object.Commit, error) {
+	r, err := s.repo.Reference(ref, true)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", ref, err)
+	}
+	commit, err := s.repo.CommitObject(r.Hash())
+	if err != nil {
+		return nil, fmt.Errorf("failed to read commit of %s: %w", ref, err)
+	}
+	return commit, nil
+}
+
+// deadlineProxy returns the proxy options that carry ctx's deadline to an ssh connection, none for
+// other remotes or a ctx without a deadline. go-git dials ssh and runs its handshake without the
+// context, so a remote that accepts and never answers would hold s.mu forever.
+func (s *Store) deadlineProxy(ctx context.Context, remoteURL string) transport.ProxyOptions {
+	deadline, ok := ctx.Deadline()
+	if !ok || !s.isSSH(remoteURL) {
+		return transport.ProxyOptions{}
+	}
+	registerDeadlineDialer.Do(func() { proxy.RegisterDialerType(deadlineScheme, newDeadlineDialer) })
+	return transport.ProxyOptions{URL: fmt.Sprintf("%s://remote?deadline=%d", deadlineScheme, deadline.UnixNano())}
+}
+
 // isSSH reports whether remoteURL is reached over ssh.
 func (s *Store) isSSH(remoteURL string) bool {
 	ep, err := transport.NewEndpoint(remoteURL)
 	return err == nil && ep.Protocol == "ssh"
 }
 
-// deadlineScheme is the proxy scheme PushContext routes ssh pushes through.
+// deadlineScheme is the proxy scheme ssh pushes and fetches are routed through.
 const deadlineScheme = "stash-deadline"
 
 // registerDeadlineDialer registers deadlineScheme once; the proxy registry is not safe for concurrent writes.

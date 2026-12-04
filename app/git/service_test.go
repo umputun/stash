@@ -5,12 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-pkgz/lgr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -246,6 +250,7 @@ func TestService_Run(t *testing.T) {
 	t.Run("commit triggers a push without inline pull", func(t *testing.T) {
 		st := &mocks.StorerMock{
 			CommitFunc:      func(req git.CommitRequest) error { return nil },
+			FastForwardFunc: func(context.Context) error { return nil },
 			PushContextFunc: func(context.Context) error { return nil },
 		}
 		s := git.NewService(st, git.ServiceOpts{PushSync: true, PushInterval: time.Hour})
@@ -282,7 +287,8 @@ func TestService_Run(t *testing.T) {
 		var calls atomic.Int32
 		finalStarted, release := make(chan struct{}), make(chan struct{})
 		st := &mocks.StorerMock{
-			CommitFunc: func(req git.CommitRequest) error { return nil },
+			CommitFunc:      func(req git.CommitRequest) error { return nil },
+			FastForwardFunc: func(context.Context) error { return nil },
 			PushContextFunc: func(ctx context.Context) error {
 				switch calls.Add(1) {
 				case 1:
@@ -314,6 +320,150 @@ func TestService_Run(t *testing.T) {
 		close(release)
 		<-done
 		assert.Equal(t, int32(3), calls.Load())
+	})
+}
+
+func TestService_Record_FastForward(t *testing.T) {
+	commitReq := func() (git.CommitRequest, error) { return git.CommitRequest{Key: "k", Operation: "update"}, nil }
+
+	t.Run("background push mode fast-forwards after the write, before the commit, with a bounded context", func(t *testing.T) {
+		var events []string
+		st := &mocks.StorerMock{
+			FastForwardFunc: func(ctx context.Context) error {
+				deadline, ok := ctx.Deadline()
+				assert.True(t, ok)
+				assert.LessOrEqual(t, time.Until(deadline), git.FetchTimeout)
+				events = append(events, "fast-forward")
+				return nil
+			},
+			CommitFunc: func(git.CommitRequest) error { events = append(events, "commit"); return nil },
+		}
+		s := git.NewService(st, git.ServiceOpts{PushInterval: time.Hour})
+		require.NoError(t, s.Record(func() (git.CommitRequest, error) {
+			events = append(events, "write")
+			return git.CommitRequest{Key: "k", Operation: "update"}, nil
+		}))
+		assert.Equal(t, []string{"write", "fast-forward", "commit"}, events)
+	})
+
+	t.Run("failed write does not reach the remote", func(t *testing.T) {
+		st := &mocks.StorerMock{}
+		s := git.NewService(st, git.ServiceOpts{PushInterval: time.Hour})
+		err := s.Record(func() (git.CommitRequest, error) { return git.CommitRequest{}, errors.New("db error") })
+		require.Error(t, err)
+		assert.Empty(t, st.FastForwardCalls())
+	})
+
+	t.Run("inline push mode does not fast-forward", func(t *testing.T) {
+		st := &mocks.StorerMock{
+			CommitFunc: func(git.CommitRequest) error { return nil },
+			PullFunc:   func() error { return nil },
+			PushFunc:   func() error { return nil },
+		}
+		require.NoError(t, git.NewService(st, git.ServiceOpts{PushSync: true}).Record(commitReq))
+		assert.Empty(t, st.FastForwardCalls())
+		assert.Len(t, st.CommitCalls(), 1)
+	})
+
+	tests := []struct {
+		name    string
+		ffErr   error
+		wantLog string
+	}{
+		{name: "diverged branch is logged as an error", ffErr: fmt.Errorf("x: %w", git.ErrDiverged), wantLog: "ERROR git branch diverged"},
+		{name: "unreachable remote is logged as a warning", ffErr: errors.New("failed to fetch: no route"), wantLog: "WARN  git fast-forward failed"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name+" and the commit goes ahead", func(t *testing.T) {
+			buf := &syncBuffer{}
+			lgr.Setup(lgr.Out(buf), lgr.Err(buf))
+			t.Cleanup(func() { lgr.Setup(lgr.Out(os.Stdout), lgr.Err(os.Stderr)) })
+			st := &mocks.StorerMock{
+				FastForwardFunc: func(context.Context) error { return tc.ffErr },
+				CommitFunc:      func(git.CommitRequest) error { return nil },
+			}
+			require.NoError(t, git.NewService(st, git.ServiceOpts{PushInterval: time.Hour}).Record(commitReq))
+			assert.Len(t, st.CommitCalls(), 1)
+			assert.Contains(t, buf.String(), tc.wantLog)
+		})
+	}
+}
+
+func TestService_Record_WriterTakeover(t *testing.T) {
+	newInstance := func(t *testing.T, bare string) (*git.Store, *git.Service) {
+		t.Helper()
+		st, err := git.New(git.Config{Path: filepath.Join(t.TempDir(), "history"), URL: bare})
+		require.NoError(t, err)
+		return st, git.NewService(st, git.ServiceOpts{PushInterval: time.Hour})
+	}
+	record := func(t *testing.T, s *git.Service, key string) {
+		t.Helper()
+		require.NoError(t, s.Record(func() (git.CommitRequest, error) {
+			return git.CommitRequest{Key: key, Value: []byte("v-" + key), Operation: "set", Author: git.DefaultAuthor()}, nil
+		}))
+	}
+	remoteKeys := func(t *testing.T, bare string) []string {
+		t.Helper()
+		st, err := git.New(git.Config{Path: filepath.Join(t.TempDir(), "check"), URL: bare})
+		require.NoError(t, err)
+		all, err := st.ReadAll()
+		require.NoError(t, err)
+		return slices.Sorted(maps.Keys(all))
+	}
+	newBare := func(t *testing.T) string {
+		t.Helper()
+		bare := filepath.Join(t.TempDir(), "remote.git")
+		_, err := gogit.PlainInit(bare, true)
+		require.NoError(t, err)
+		return bare
+	}
+
+	t.Run("idle instance catches up before its first write", func(t *testing.T) {
+		bare := newBare(t)
+		stA, svcA := newInstance(t, bare)
+		record(t, svcA, "k1")
+		require.NoError(t, stA.PushContext(t.Context()))
+		stB, svcB := newInstance(t, bare)
+		record(t, svcA, "k2")
+		require.NoError(t, stA.PushContext(t.Context()))
+
+		record(t, svcB, "k3")
+		require.NoError(t, stB.PushContext(t.Context()))
+		assert.Equal(t, []string{"k1", "k2", "k3"}, remoteKeys(t, bare))
+	})
+
+	t.Run("local commits ahead of the remote are kept and pushed", func(t *testing.T) {
+		bare := newBare(t)
+		stA, svcA := newInstance(t, bare)
+		record(t, svcA, "k1")
+		require.NoError(t, stA.PushContext(t.Context()))
+		record(t, svcA, "k2")
+		record(t, svcA, "k3")
+		require.NoError(t, stA.PushContext(t.Context()))
+		assert.Equal(t, []string{"k1", "k2", "k3"}, remoteKeys(t, bare))
+	})
+
+	t.Run("diverged branch is reported and never forced", func(t *testing.T) {
+		buf := &syncBuffer{}
+		lgr.Setup(lgr.Out(buf), lgr.Err(buf))
+		t.Cleanup(func() { lgr.Setup(lgr.Out(os.Stdout), lgr.Err(os.Stderr)) })
+
+		bare := newBare(t)
+		stA, svcA := newInstance(t, bare)
+		record(t, svcA, "k1")
+		require.NoError(t, stA.PushContext(t.Context()))
+		stB, svcB := newInstance(t, bare)
+		record(t, svcB, "b-local")
+		record(t, svcA, "k2")
+		require.NoError(t, stA.PushContext(t.Context()))
+
+		record(t, svcB, "k3")
+		require.Error(t, stB.PushContext(t.Context()))
+		assert.Equal(t, []string{"k1", "k2"}, remoteKeys(t, bare))
+		assert.Contains(t, buf.String(), "diverged")
+		all, err := stB.ReadAll()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"b-local", "k1", "k3"}, slices.Sorted(maps.Keys(all)))
 	})
 }
 

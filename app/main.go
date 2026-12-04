@@ -506,6 +506,18 @@ func initGitStore(encryptor *store.Crypto) (*git.Store, error) {
 // after the local repository was lost or missed writes. A value it cannot read stops startup,
 // since leaving it out would make the sync delete it from git.
 func syncGit(ctx context.Context, kv *store.Store, gs *git.Store) error {
+	// the sync deletes stored keys the database lacks, so it must run on the remote's history, and
+	// the key list must be taken after the fetch, or a key pushed in between would be deleted
+	ffCtx, cancel := context.WithTimeout(ctx, git.FetchTimeout)
+	ffErr := gs.FastForward(ffCtx)
+	cancel()
+	switch {
+	case errors.Is(ffErr, git.ErrDiverged):
+		log.Printf("[ERROR] git branch diverged from the remote, commits stay unpushed until resolved: %v", ffErr)
+	case ffErr != nil:
+		log.Printf("[WARN] git fast-forward failed, syncing on the local history: %v", ffErr)
+	}
+
 	keys, err := kv.List(ctx, enum.SecretsFilterAll)
 	if err != nil {
 		return fmt.Errorf("failed to list keys for git sync: %w", err)

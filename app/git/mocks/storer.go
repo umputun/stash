@@ -22,6 +22,9 @@ import (
 //			DeleteFunc: func(key string, author git.Author) error {
 //				panic("mock out the Delete method")
 //			},
+//			FastForwardFunc: func(ctx context.Context) error {
+//				panic("mock out the FastForward method")
+//			},
 //			GetRevisionFunc: func(key string, rev string) ([]byte, string, error) {
 //				panic("mock out the GetRevision method")
 //			},
@@ -49,6 +52,9 @@ type StorerMock struct {
 
 	// DeleteFunc mocks the Delete method.
 	DeleteFunc func(key string, author git.Author) error
+
+	// FastForwardFunc mocks the FastForward method.
+	FastForwardFunc func(ctx context.Context) error
 
 	// GetRevisionFunc mocks the GetRevision method.
 	GetRevisionFunc func(key string, rev string) ([]byte, string, error)
@@ -79,6 +85,11 @@ type StorerMock struct {
 			// Author is the author argument value.
 			Author git.Author
 		}
+		// FastForward holds details about calls to the FastForward method.
+		FastForward []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+		}
 		// GetRevision holds details about calls to the GetRevision method.
 		GetRevision []struct {
 			// Key is the key argument value.
@@ -107,6 +118,7 @@ type StorerMock struct {
 	}
 	lockCommit      sync.RWMutex
 	lockDelete      sync.RWMutex
+	lockFastForward sync.RWMutex
 	lockGetRevision sync.RWMutex
 	lockHistory     sync.RWMutex
 	lockPull        sync.RWMutex
@@ -179,6 +191,38 @@ func (mock *StorerMock) DeleteCalls() []struct {
 	mock.lockDelete.RLock()
 	calls = mock.calls.Delete
 	mock.lockDelete.RUnlock()
+	return calls
+}
+
+// FastForward calls FastForwardFunc.
+func (mock *StorerMock) FastForward(ctx context.Context) error {
+	if mock.FastForwardFunc == nil {
+		panic("StorerMock.FastForwardFunc: method is nil but Storer.FastForward was just called")
+	}
+	callInfo := struct {
+		Ctx context.Context
+	}{
+		Ctx: ctx,
+	}
+	mock.lockFastForward.Lock()
+	mock.calls.FastForward = append(mock.calls.FastForward, callInfo)
+	mock.lockFastForward.Unlock()
+	return mock.FastForwardFunc(ctx)
+}
+
+// FastForwardCalls gets all the calls that were made to FastForward.
+// Check the length with:
+//
+//	len(mockedStorer.FastForwardCalls())
+func (mock *StorerMock) FastForwardCalls() []struct {
+	Ctx context.Context
+} {
+	var calls []struct {
+		Ctx context.Context
+	}
+	mock.lockFastForward.RLock()
+	calls = mock.calls.FastForward
+	mock.lockFastForward.RUnlock()
 	return calls
 }
 
