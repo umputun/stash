@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.22.2] - 2026-12-04
+
+### Fixed
+- With two `--git.url` instances writing to one database and branch, a rejected non-fast-forward push could leave one instance unable to publish its local commits. Stash now replays its unpushed commits on top of the remote's, keeping their author, operation and format, and pushes again, up to three pushes per round; the branch is never forced (#169)
+  - Several instances may write at the same time. The README section "Remote as the History Home" lists the limits that remain: git can hold an older value of a key changed through two instances until the next write or startup sync, history is read from the local copy without fetching, and a PUT racing a DELETE of the same key on another instance can report success without storing the value
+
 ## [0.22.1] - 2026-12-04
 
 ### Fixed
