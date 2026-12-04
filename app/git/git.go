@@ -491,37 +491,13 @@ func (s *Store) deleteLocked(key string, author Author) error {
 	now := time.Now()
 	filePath := s.keyToPath(key)
 
-	root, err := os.OpenRoot(s.cfg.Path)
-	if err != nil {
-		return fmt.Errorf("failed to open repository: %w", err)
-	}
-	defer root.Close()
-
-	// check if file exists
-	if _, statErr := root.Lstat(filePath); os.IsNotExist(statErr) {
-		return nil // nothing to delete
-	}
-
-	// remove file
-	if rmErr := root.Remove(filePath); rmErr != nil {
-		return fmt.Errorf("failed to remove file: %w", rmErr)
-	}
-	// go-git leaves emptied directories behind, and an empty a.val/ blocks a later key a;
-	// the walk stops at the first directory that is not empty
-	for dir := filepath.Dir(filePath); dir != "."; dir = filepath.Dir(dir) {
-		if root.Remove(dir) != nil {
-			break
-		}
-	}
-
-	// stage deletion
 	wt, err := s.repo.Worktree()
 	if err != nil {
 		return fmt.Errorf("failed to get worktree: %w", err)
 	}
-
-	if _, rmErr := wt.Remove(filePath); rmErr != nil {
-		return fmt.Errorf("failed to stage deletion: %w", rmErr)
+	removed, err := s.removeKeyFile(wt, filePath)
+	if err != nil || !removed {
+		return err
 	}
 
 	// commit deletion
@@ -538,6 +514,34 @@ func (s *Store) deleteLocked(key string, author Author) error {
 	}
 
 	return nil
+}
+
+// removeKeyFile removes the value file at filePath and stages its removal, reporting false when there
+// is no such file.
+func (s *Store) removeKeyFile(wt *git.Worktree, filePath string) (bool, error) {
+	root, err := os.OpenRoot(s.cfg.Path)
+	if err != nil {
+		return false, fmt.Errorf("failed to open repository: %w", err)
+	}
+	defer root.Close()
+
+	if _, statErr := root.Lstat(filePath); os.IsNotExist(statErr) {
+		return false, nil
+	}
+	if rmErr := root.Remove(filePath); rmErr != nil {
+		return false, fmt.Errorf("failed to remove file: %w", rmErr)
+	}
+	// go-git leaves emptied directories behind, and an empty a.val/ blocks a later key a;
+	// the walk stops at the first directory that is not empty
+	for dir := filepath.Dir(filePath); dir != "."; dir = filepath.Dir(dir) {
+		if root.Remove(dir) != nil {
+			break
+		}
+	}
+	if _, rmErr := wt.Remove(filePath); rmErr != nil {
+		return false, fmt.Errorf("failed to stage deletion: %w", rmErr)
+	}
+	return true, nil
 }
 
 // Push pushes commits to remote repository
@@ -581,7 +585,8 @@ var ErrDiverged = errors.New("local branch diverged from the remote branch")
 
 // FastForward fetches the branch from the remote and, when the local branch is behind it, moves the
 // branch, index and worktree to the remote tip. A local branch that is ahead, or a remote without
-// the branch, is left alone. A diverged branch is left alone too and returns ErrDiverged.
+// the branch, is left alone. A diverged branch gets its local commits replayed on the remote tip;
+// a chain without stash's one-key commits returns ErrDiverged, and a failed replay its own error.
 func (s *Store) FastForward(ctx context.Context) error {
 	if s.cfg.Remote == "" {
 		return nil // no remote configured
@@ -644,7 +649,90 @@ func (s *Store) FastForward(ctx context.Context) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("%w: local %s, remote %s", ErrDiverged, local.Hash, remote.Hash)
+	return s.replayLocked(local, remote)
+}
+
+// replayLocked recommits the local commits the remote lacks on top of the remote tip, each with its
+// original message, author and stored value of its key. A chain that does not reach the remote
+// history, or holds a commit without a valid key line, returns ErrDiverged with nothing changed;
+// other failures try to reset the branch to its original tip.
+func (s *Store) replayLocked(local, remote *object.Commit) error {
+	var pending []*object.Commit // newest first
+	for c := local; ; {
+		isBase, err := c.IsAncestor(remote)
+		if err != nil {
+			return fmt.Errorf("failed to compare with the remote branch: %w", err)
+		}
+		if isBase {
+			break
+		}
+		if c.NumParents() != 1 || s.validateKey(s.parseKeyFromCommit(c.Message)) != nil {
+			return fmt.Errorf("%w: local %s, remote %s", ErrDiverged, local.Hash, remote.Hash)
+		}
+		pending = append(pending, c)
+		parent, err := c.Parent(0)
+		if err != nil {
+			return fmt.Errorf("failed to read parent of %s: %w", c.Hash, err)
+		}
+		c = parent
+	}
+
+	wt, err := s.repo.Worktree()
+	if err != nil {
+		return fmt.Errorf("failed to get worktree: %w", err)
+	}
+	// go-git moves the branch before it resets the index and worktree, so a failed reset
+	// needs the rollback too
+	replayErr := wt.Reset(&git.ResetOptions{Commit: remote.Hash, Mode: git.HardReset})
+	for i := len(pending) - 1; i >= 0 && replayErr == nil; i-- {
+		replayErr = s.replayCommit(wt, pending[i])
+	}
+	if replayErr == nil {
+		log.Printf("[INFO] git branch diverged from the remote, replayed %d local commits on %s", len(pending), remote.Hash)
+		return nil
+	}
+	if resetErr := wt.Reset(&git.ResetOptions{Commit: local.Hash, Mode: git.HardReset}); resetErr != nil {
+		return fmt.Errorf("failed to replay local commits: %w, and to restore %s: %w", replayErr, local.Hash, resetErr)
+	}
+	return fmt.Errorf("failed to replay local commits on %s: %w", remote.Hash, replayErr)
+}
+
+func (s *Store) replayCommit(wt *git.Worktree, c *object.Commit) error {
+	key := s.parseKeyFromCommit(c.Message)
+	var err error
+	if s.parseOperationFromCommit(c.Message) == "delete" {
+		_, err = s.removeKeyFile(wt, s.keyToPath(key))
+	} else {
+		err = s.stageStoredValue(wt, c, key)
+	}
+	if err != nil {
+		return err
+	}
+	author := c.Author
+	if _, err := wt.Commit(c.Message, &git.CommitOptions{Author: &author, AllowEmptyCommits: true}); err != nil {
+		return fmt.Errorf("failed to commit: %w", err)
+	}
+	return nil
+}
+
+// stageStoredValue writes key's value file as c stores it, already encoded, and stages it.
+func (s *Store) stageStoredValue(wt *git.Worktree, c *object.Commit, key string) error {
+	filePath := s.keyToPath(key)
+	f, err := c.File(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to read %s in %s: %w", filePath, c.Hash, err)
+	}
+	content, err := f.Contents()
+	if err != nil {
+		return fmt.Errorf("failed to read %s in %s: %w", filePath, c.Hash, err)
+	}
+	if _, err = s.writeKeyFile(key, []byte(content)); err != nil {
+		return err
+	}
+	if _, err = wt.Add(filePath); err != nil {
+		return fmt.Errorf("failed to stage file: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) branchCommit(ref plumbing.ReferenceName) (*object.Commit, error) {

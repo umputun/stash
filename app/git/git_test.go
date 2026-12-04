@@ -477,12 +477,102 @@ func TestStore_FastForward(t *testing.T) {
 		assert.Equal(t, head, after)
 	})
 
-	t.Run("diverged returns ErrDiverged and changes nothing", func(t *testing.T) {
+	t.Run("diverged replays local commits on the remote tip", func(t *testing.T) {
+		bare := seedRemote(t, map[string]string{"k": "A", "k1": "1"})
+		a, b := clone(t, bare), clone(t, bare)
+		require.NoError(t, a.Commit(CommitRequest{Key: "k", Value: []byte("B"), Operation: "update", Format: "text", Author: DefaultAuthor()}))
+		set(t, a, "k2")
+		require.NoError(t, a.Push())
+		remoteHead, err := a.repo.Head()
+		require.NoError(t, err)
+
+		bob := Author{Name: "bob", Email: "bob@example.com"}
+		require.NoError(t, b.Commit(CommitRequest{Key: "k", Value: []byte("A"), Operation: "update", Format: "yaml", Author: bob}))
+		require.NoError(t, b.Commit(CommitRequest{Key: "k3", Value: []byte("v3"), Operation: "create", Format: "json", Author: bob}))
+		require.NoError(t, b.Delete("k1", bob))
+
+		require.NoError(t, b.FastForward(t.Context()))
+		require.NoError(t, b.Push())
+
+		fresh := clone(t, bare)
+		all, err := fresh.ReadAll()
+		require.NoError(t, err)
+		assert.Equal(t, map[string]KeyValue{
+			"k":  {Value: []byte("A"), Format: "yaml"},
+			"k2": {Value: []byte("v-k2"), Format: "text"},
+			"k3": {Value: []byte("v3"), Format: "json"},
+		}, all)
+
+		head, err := fresh.repo.Head()
+		require.NoError(t, err)
+		headCommit, err := fresh.repo.CommitObject(head.Hash())
+		require.NoError(t, err)
+		remoteCommit, err := fresh.repo.CommitObject(remoteHead.Hash())
+		require.NoError(t, err)
+		linear, err := remoteCommit.IsAncestor(headCommit)
+		require.NoError(t, err)
+		assert.True(t, linear, "replayed commits must sit on top of the remote tip")
+
+		hist, err := fresh.History("k", 0)
+		require.NoError(t, err)
+		require.Len(t, hist, 3)
+		assert.Equal(t, "bob", hist[0].Author)
+		assert.Equal(t, "yaml", hist[0].Format)
+		assert.Equal(t, "A", string(hist[0].Value))
+		assert.Equal(t, "B", string(hist[1].Value))
+	})
+
+	t.Run("replayed delete of a key the remote already removed keeps its commit", func(t *testing.T) {
+		bare := seedRemote(t, map[string]string{"k1": "1"})
+		a, b := clone(t, bare), clone(t, bare)
+		require.NoError(t, a.Delete("k1", DefaultAuthor()))
+		require.NoError(t, a.Push())
+		require.NoError(t, b.Delete("k1", Author{Name: "bob", Email: "bob@example.com"}))
+
+		require.NoError(t, b.FastForward(t.Context()))
+		hist, err := b.History("k1", 0)
+		require.NoError(t, err)
+		require.Len(t, hist, 3)
+		assert.Equal(t, "bob", hist[0].Author)
+		assert.Equal(t, "delete", hist[0].Operation)
+		assert.Empty(t, keys(t, b))
+	})
+
+	t.Run("failed replay restores the original branch, index and worktree", func(t *testing.T) {
+		bare := seedRemote(t, map[string]string{"k1": "1"})
+		a, b := clone(t, bare), clone(t, bare)
+		set(t, a, "c")
+		require.NoError(t, a.Push())
+		set(t, b, "x")
+		set(t, b, "c.val/d")
+		head, err := b.Head()
+		require.NoError(t, err)
+
+		err = b.FastForward(t.Context())
+		require.ErrorContains(t, err, "failed to replay local commits")
+		require.NotErrorIs(t, err, ErrDiverged)
+		after, err := b.Head()
+		require.NoError(t, err)
+		assert.Equal(t, head, after)
+		assert.Equal(t, []string{"c.val/d", "k1", "x"}, keys(t, b))
+		assert.DirExists(t, filepath.Join(b.cfg.Path, "c.val"))
+		wt, err := b.repo.Worktree()
+		require.NoError(t, err)
+		status, err := wt.Status()
+		require.NoError(t, err)
+		assert.True(t, status.IsClean(), "status: %s", status)
+	})
+
+	t.Run("local commit without a key line returns ErrDiverged and changes nothing", func(t *testing.T) {
 		bare := seedRemote(t, map[string]string{"k1": "1"})
 		a, b := clone(t, bare), clone(t, bare)
 		set(t, a, "k2")
 		require.NoError(t, a.Push())
 		set(t, b, "k3")
+		wt, err := b.repo.Worktree()
+		require.NoError(t, err)
+		_, err = wt.Commit("manual edit", &git.CommitOptions{Author: &object.Signature{Name: "x", When: time.Now()}, AllowEmptyCommits: true})
+		require.NoError(t, err)
 		head, err := b.Head()
 		require.NoError(t, err)
 
