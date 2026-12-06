@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.22.3] - 2026-12-05
+
+### Fixed
+- The web UI key drawer wrapped long values, such as JSON env blobs, mid-line at its 640px desktop default. View, Edit and revision drawers now size themselves when opened from an estimate of the value's longest line, up to 92% of the viewport on wider screens; New Key does the same with the submitted value when an error reopens the form. Highlighted lines past that cap scroll sideways, and View and Edit open at the same width for the same value (#172)
+  - Short values and history use the 640px default where space permits. On mobile, drawers fill the screen
+
 ## [0.22.2] - 2026-12-04
 
 ### Fixed
