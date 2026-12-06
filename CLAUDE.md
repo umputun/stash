@@ -209,6 +209,7 @@ Audit web handler in `app/server/web/audit.go`. Uses same page size as key list 
 - View modal shows format badge (`.format-badge`) except for text format
 - Syntax highlighting uses Chroma (`.highlighted-code` class)
 - Modals: `#main-modal` for view/edit/create, `#confirm-modal` for delete confirmation
+- Drawer width: view, create/edit and revision mark `.modal-body` with `value-sized` and `--value-cols` (`valueCols` template func) to size the desktop drawer from an estimate of the longest line, 640px to 92vw; long highlighted lines scroll sideways at the cap, other drawers use the 640px default where it fits, and on mobile the drawer fills the viewport
 - Modal close: Escape key or clicking backdrop
 
 ## Auth Routes (when enabled)

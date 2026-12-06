@@ -213,6 +213,28 @@ func TestHandler_ValueForDisplay(t *testing.T) {
 	})
 }
 
+func TestValueCols(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{name: "empty", value: "", want: 0},
+		{name: "single line", value: "hello", want: 5},
+		{name: "longest of several lines", value: "ab\nabcdef\nabc", want: 6},
+		{name: "crlf line endings", value: "abcd\r\nab\r\n", want: 4},
+		{name: "runes not bytes", value: "привет", want: 6},
+		{name: "leading tab", value: "\tab", want: 10},
+		{name: "tab advances to next stop", value: "abc\td", want: 9},
+		{name: "tab at a stop", value: "abcdefgh\tx", want: 17},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, valueCols(tt.value))
+		})
+	}
+}
+
 func TestHandler_ValueFromForm(t *testing.T) {
 	h := newTestHandler(t)
 
