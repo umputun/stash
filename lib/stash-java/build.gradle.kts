@@ -25,7 +25,7 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 
     // testing
-    testImplementation(platform("org.junit:junit-bom:5.14.4"))
+    testImplementation(platform("org.junit:junit-bom:5.14.5"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
