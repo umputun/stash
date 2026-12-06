@@ -102,6 +102,7 @@ func TestHandler_HandleKeyView(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Contains(t, rec.Body.String(), "testvalue")
+		assert.Contains(t, rec.Body.String(), `class="modal-body value-sized" style="--value-cols: 9"`)
 	})
 
 	t.Run("not found", func(t *testing.T) {
@@ -155,6 +156,7 @@ func TestHandler_HandleKeyEdit(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Contains(t, rec.Body.String(), "editvalue")
+		assert.Contains(t, rec.Body.String(), `class="modal-body value-sized" style="--value-cols: 9"`)
 	})
 
 	t.Run("not found", func(t *testing.T) {
@@ -922,6 +924,7 @@ func TestHandler_HandleKeyRevision(t *testing.T) {
 		h.handleKeyRevision(rec, req)
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Contains(t, rec.Body.String(), "abc1234")
+		assert.Contains(t, rec.Body.String(), `class="modal-body value-sized" style="--value-cols: 17"`)
 	})
 }
 

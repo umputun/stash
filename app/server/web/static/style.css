@@ -907,6 +907,26 @@ table {
     overflow: hidden;
 }
 
+.drawer:has(.value-sized) {
+    width: auto;
+    min-width: min(var(--drawer-width), 100vw);
+    max-width: 92vw;
+}
+
+/* the drawer shrinks to fit the value's estimated width; percentage min/max widths are ignored
+   while that fit is computed, then pin the value to the drawer's actual width */
+.value-sized .value-content,
+.value-sized .form-group textarea {
+    width: calc(var(--value-cols) * 1ch + 32px);
+    min-width: 100%;
+    max-width: 100%;
+}
+
+.drawer:has(.value-sized) .modal-header,
+.value-sized .value-key {
+    contain: inline-size;
+}
+
 .confirm-backdrop {
     justify-content: center;
     align-items: center;
@@ -1119,6 +1139,10 @@ table {
     line-height: 1.6;
     white-space: pre-wrap;
     word-break: break-word;
+}
+
+.highlighted-code pre.chroma {
+    white-space: pre;
 }
 
 .confirm-dialog p {
@@ -1602,8 +1626,11 @@ table {
         grid-template-columns: 1fr;
     }
 
-    .drawer {
+    .drawer,
+    .drawer:has(.value-sized) {
         width: 100vw;
+        min-width: 0;
+        max-width: 100vw;
         border-left: none;
     }
 

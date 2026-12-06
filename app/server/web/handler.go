@@ -232,14 +232,33 @@ func templateFuncs() template.FuncMap {
 			}
 			return key
 		},
-		"add": func(a, b int) int { return a + b },
-		"sub": func(a, b int) int { return a - b },
+		"valueCols": valueCols,
+		"add":       func(a, b int) int { return a + b },
+		"sub":       func(a, b int) int { return a - b },
 	}
 
 	// add audit template functions
 	maps.Copy(funcs, AuditTemplateFuncs())
 
 	return funcs
+}
+
+// valueCols estimates the width of a value in monospace columns: its longest line in runes,
+// with tabs advancing to the next eight-column stop.
+func valueCols(s string) int {
+	longest := 0
+	for line := range strings.SplitSeq(s, "\n") {
+		cols := 0
+		for _, r := range strings.TrimSuffix(line, "\r") {
+			if r == '\t' {
+				cols += 8 - cols%8
+				continue
+			}
+			cols++
+		}
+		longest = max(longest, cols)
+	}
+	return longest
 }
 
 // parseTemplates parses all templates from embedded filesystem.

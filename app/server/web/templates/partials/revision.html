@@ -7,7 +7,7 @@
         <button type="button" class="modal-close" aria-label="Close" onclick="hideModal('main-modal')">&times;</button>
     </div>
 </div>
-<div class="modal-body">
+<div class="modal-body value-sized" style="--value-cols: {{valueCols .Value}}">
     <div class="form-group">
         <label>Key</label>
         <div class="value-display value-key"><span class="key-prefix">{{keyPrefix .Key}}</span><span class="key-leaf">{{keyLeaf .Key}}</span></div>

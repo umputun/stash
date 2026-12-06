@@ -4,7 +4,9 @@ package e2e
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -756,4 +758,72 @@ func TestUI_SecretsNotConfiguredError(t *testing.T) {
 	// close modal
 	require.NoError(t, page.Locator("#main-modal .modal-close").Click())
 	waitHidden(t, modal)
+}
+
+func TestUI_DrawerFitsValueWidth(t *testing.T) {
+	longKey, shortKey := "e2e-ui/drawer-long", "e2e-ui/drawer-short"
+	longLine := `  "LONG_BEARER_TOKEN": "` + strings.Repeat("Z", 134) + `",`
+	longValue := "{\n" + longLine + "\n  \"SHORT\": \"x\"\n}"
+	for key, value := range map[string]string{longKey: longValue, shortKey: `{"port": 8080}`} {
+		req, err := http.NewRequest(http.MethodPut, baseURL+"/kv/"+key, strings.NewReader(value))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		req.Header.Set("X-Stash-Format", "json")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Contains(t, []int{http.StatusOK, http.StatusCreated}, resp.StatusCode)
+		t.Cleanup(func() { deleteKeyViaAPI(t, key) })
+	}
+
+	page := newPage(t)
+	login(t, page, "admin", "testpass")
+
+	drawerWidth := func(t *testing.T) float64 {
+		box, err := page.Locator(".drawer").BoundingBox()
+		require.NoError(t, err)
+		return box.Width
+	}
+	openAt := func(t *testing.T, width int, key string) {
+		require.NoError(t, page.SetViewportSize(width, 900))
+		_, err := page.Goto(baseURL + "/")
+		require.NoError(t, err)
+		viewKey(t, page, key)
+		waitVisible(t, page.Locator("#modal-content .highlighted-code"))
+	}
+	preFits := func(t *testing.T) bool {
+		fits, err := page.Locator("#modal-content pre.chroma").Evaluate(`p => p.scrollWidth <= p.clientWidth`, nil)
+		require.NoError(t, err)
+		return fits.(bool)
+	}
+
+	t.Run("view fits a long line and edit keeps the width", func(t *testing.T) {
+		openAt(t, 1920, longKey)
+		viewWidth := drawerWidth(t)
+		assert.Greater(t, viewWidth, 640.0)
+		assert.True(t, preFits(t), "the longest line should fit without sideways scroll")
+
+		_, err := page.ExpectResponse(regexp.MustCompile(`/web/keys/edit/`), func() error {
+			return page.Locator(`#modal-content button:has-text("Edit")`).Click()
+		}, playwright.PageExpectResponseOptions{Timeout: playwright.Float(15000)})
+		require.NoError(t, err)
+		waitVisible(t, page.Locator(`textarea[name="value"]`))
+		assert.InDelta(t, viewWidth, drawerWidth(t), 1)
+	})
+
+	t.Run("long line is capped and scrolls sideways", func(t *testing.T) {
+		openAt(t, 1280, longKey)
+		assert.InDelta(t, 1280*0.92, drawerWidth(t), 1)
+		assert.False(t, preFits(t), "a line past the cap should scroll sideways")
+	})
+
+	t.Run("short value keeps the default width", func(t *testing.T) {
+		openAt(t, 1920, shortKey)
+		assert.InDelta(t, 640, drawerWidth(t), 1)
+	})
+
+	t.Run("mobile drawer takes the full width", func(t *testing.T) {
+		openAt(t, 390, longKey)
+		assert.InDelta(t, 390, drawerWidth(t), 1)
+	})
 }

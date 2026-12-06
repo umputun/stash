@@ -16,7 +16,7 @@
       hx-include="#search-input, #list-filter, #list-sort, #list-dir, #current-page"
       data-close-modal>
     {{if not .IsNew}}<input type="hidden" name="updated_at" value="{{.UpdatedAt}}">{{end}}
-    <div class="modal-body">
+    <div class="modal-body value-sized" style="--value-cols: {{valueCols .Value}}">
         {{if .Conflict}}
         <div class="conflict-warning">
             <strong>Conflict detected:</strong> This key was modified by another user while you were editing.
