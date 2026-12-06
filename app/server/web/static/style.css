@@ -913,17 +913,20 @@ table {
     max-width: 92vw;
 }
 
-/* the drawer shrinks to fit the value's estimated width; percentage min/max widths are ignored
-   while that fit is computed, then pin the value to the drawer's actual width */
+/* the drawer shrinks to fit the value's estimated width plus padding, border and a classic
+   scrollbar; percentage min/max widths are ignored while that fit is computed, then pin the value
+   to the drawer's actual width */
 .value-sized .value-content,
 .value-sized .form-group textarea {
-    width: calc(var(--value-cols) * 1ch + 32px);
+    width: calc(var(--value-cols) * 1ch + 50px);
     min-width: 100%;
     max-width: 100%;
 }
 
 .drawer:has(.value-sized) .modal-header,
-.value-sized .value-key {
+.value-sized .value-key,
+.value-sized .error-message,
+.value-sized .conflict-warning {
     contain: inline-size;
 }
 
@@ -1141,8 +1144,10 @@ table {
     word-break: break-word;
 }
 
+/* the value panel owns both scroll axes, so a long line's scrollbar stays in view on a tall value */
 .highlighted-code pre.chroma {
     white-space: pre;
+    overflow: visible;
 }
 
 .confirm-dialog p {
