@@ -325,6 +325,13 @@ func runRestore(ctx context.Context) error {
 		}
 	}
 
+	// a commit not written by stash can carry notes the store refuses, dropping that key after the clear
+	for key, kv := range kvPairs {
+		if !store.ValidNotes(kv.Notes) {
+			return fmt.Errorf("repository key %q has notes the store cannot hold: %w", key, store.ErrInvalidNotes)
+		}
+	}
+
 	// initialize database store
 	kvStore, dbErr := store.New(opts.DB, storeOpts...)
 	if dbErr != nil {

@@ -134,8 +134,6 @@ func (h *Handler) handleKeyEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// notes are shown only to readers; a form without the field keeps them on save
-	canRead := h.Auth.CheckUserPermission(username, key, false)
 	displayValue, isBinary := h.valueForDisplay(entry.Value)
 	data := templateData{
 		Key:          key,
@@ -143,15 +141,13 @@ func (h *Handler) handleKeyEdit(w http.ResponseWriter, r *http.Request) {
 		Format:       entry.Format,
 		Formats:      h.Validator.SupportedFormats(),
 		IsBinary:     isBinary,
-		NotesField:   canRead,
+		Notes:        entry.Notes,
+		NotesField:   true,
 		Theme:        h.getTheme(r),
 		BaseURL:      h.BaseURL,
 		CanWrite:     true,
 		Username:     username,
 		conflictData: conflictData{UpdatedAt: entry.UpdatedAt.UnixNano()},
-	}
-	if canRead {
-		data.Notes = entry.Notes
 	}
 
 	if err := h.tmpl.ExecuteTemplate(w, "form", data); err != nil {
@@ -343,7 +339,6 @@ func (h *Handler) handleKeyUpdate(w http.ResponseWriter, r *http.Request) {
 		if conflictErr, ok := errors.AsType[*store.ConflictError](err); ok {
 			h.renderConflictError(w, conflictErrorParams{
 				Key: key, Value: valueStr, Format: format, IsBinary: isBinary, Notes: notesText, NotesField: notesField,
-				CanRead:  h.Auth.CheckUserPermission(username, key, false),
 				Username: username, FormUpdatedAt: formUpdatedAt, ConflictErr: conflictErr,
 			})
 			return
@@ -548,7 +543,7 @@ func (h *Handler) handleNotesEdit(w http.ResponseWriter, r *http.Request) {
 	key := store.NormalizeKey(r.PathValue("key"))
 
 	username := h.getCurrentUser(r)
-	if !h.Auth.CheckUserPermission(username, key, false) || !h.Auth.CheckUserPermission(username, key, true) {
+	if !h.Auth.CheckUserPermission(username, key, true) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -594,18 +589,15 @@ func (h *Handler) handleNotesUpdate(w http.ResponseWriter, r *http.Request) {
 			Author: h.getAuthor(username)}, nil
 	})
 	if conflictErr, ok := errors.AsType[*store.ConflictError](err); ok {
-		data := templateData{
+		h.renderNotesForm(w, templateData{
 			Key: key, Notes: notes, BaseURL: h.BaseURL, CanWrite: true, Username: username,
 			conflictData: conflictData{
 				Conflict:        true,
+				ServerNotes:     conflictErr.Info.CurrentNotes,
 				ServerUpdatedAt: conflictErr.Info.CurrentVersion.UnixNano(),
 				UpdatedAt:       formUpdatedAt,
 			},
-		}
-		if h.Auth.CheckUserPermission(username, key, false) {
-			data.ServerNotes = conflictErr.Info.CurrentNotes
-		}
-		h.renderNotesForm(w, data)
+		})
 		return
 	}
 	if msg, ok := h.formErrorMessage(err); ok {
@@ -739,7 +731,6 @@ type conflictErrorParams struct {
 	ConflictErr   *store.ConflictError
 	Notes         string
 	NotesField    bool
-	CanRead       bool // user may see the server's current notes
 }
 
 // renderConflictError renders the form with conflict data when optimistic lock fails.
@@ -763,12 +754,10 @@ func (h *Handler) renderConflictError(w http.ResponseWriter, p conflictErrorPara
 			Conflict:        true,
 			ServerValue:     serverDisplayValue,
 			ServerFormat:    p.ConflictErr.Info.CurrentFormat,
+			ServerNotes:     p.ConflictErr.Info.CurrentNotes,
 			ServerUpdatedAt: p.ConflictErr.Info.CurrentVersion.UnixNano(),
 			UpdatedAt:       p.FormUpdatedAt,
 		},
-	}
-	if p.CanRead {
-		data.ServerNotes = p.ConflictErr.Info.CurrentNotes
 	}
 	if err := h.tmpl.ExecuteTemplate(w, "form", data); err != nil {
 		log.Printf("[ERROR] failed to execute template: %v", err)

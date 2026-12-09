@@ -646,6 +646,8 @@ Each entry includes:
 - Result (success/denied/not_found)
 - Value size (for successful operations)
 
+Requests to `/notes/{key}` are logged against that key as `read` (GET) or `update` (PUT), with no value size. The web UI's Edit Notes action is logged as `update` the same way.
+
 ### Web UI (Admin Only)
 
 Admins can view the audit log at `/audit` with filters for:

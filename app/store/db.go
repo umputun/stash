@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	log "github.com/go-pkgz/lgr"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -278,9 +277,10 @@ func (s *Store) hasColumn(table, column string) (bool, error) {
 	var query string
 	switch s.dbType {
 	case DBTypePostgres:
+		// to_regclass resolves kv through search_path like the queries do, never another schema's kv
 		query = `SELECT EXISTS (
-			SELECT 1 FROM information_schema.columns
-			WHERE table_name = $1 AND column_name = $2
+			SELECT 1 FROM pg_attribute
+			WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped
 		)`
 	default:
 		// sqlite: use pragma table_info which returns (cid, name, type, notnull, dflt_value, pk)
@@ -477,7 +477,7 @@ func (s *Store) prepareWrite(key string, w Write) (storeValue []byte, format str
 	if IsSecret(key) && !s.SecretsEnabled() {
 		return nil, "", ErrSecretsNotConfigured
 	}
-	if w.Notes != nil && !s.validNotes(*w.Notes) {
+	if w.Notes != nil && !ValidNotes(*w.Notes) {
 		return nil, "", ErrInvalidNotes
 	}
 
@@ -500,12 +500,6 @@ func (s *Store) prepareWrite(key string, w Write) (storeValue []byte, format str
 		return nil, "", fmt.Errorf("failed to encrypt key %q: %w", key, err)
 	}
 	return encrypted, format, nil
-}
-
-// validNotes reports whether notes can be stored as text by both engines: PostgreSQL rejects
-// invalid UTF-8 and NUL bytes that SQLite would keep.
-func (s *Store) validNotes(notes string) bool {
-	return utf8.ValidString(notes) && !strings.ContainsRune(notes, 0)
 }
 
 // Set stores the value, format and notes for the given key and returns the note stored.
@@ -614,7 +608,7 @@ func (s *Store) SetNotes(ctx context.Context, key, notes string, expectedVersion
 	if IsSecret(key) && !s.SecretsEnabled() {
 		return Entry{}, ErrSecretsNotConfigured
 	}
-	if !s.validNotes(notes) {
+	if !ValidNotes(notes) {
 		return Entry{}, ErrInvalidNotes
 	}
 

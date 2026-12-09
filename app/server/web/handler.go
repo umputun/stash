@@ -336,7 +336,7 @@ type conflictData struct {
 	Conflict        bool   // true when a conflict was detected on save
 	ServerValue     string // current server value (shown during conflict)
 	ServerFormat    string // current server format (shown during conflict)
-	ServerNotes     string // current server notes (shown during conflict to readers only)
+	ServerNotes     string // current server notes (shown during conflict)
 	ServerUpdatedAt int64  // server's updated_at timestamp (for retry after conflict)
 }
 

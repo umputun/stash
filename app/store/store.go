@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/umputun/stash/app/enum"
 )
@@ -19,6 +20,12 @@ var ErrConflict = errors.New("version conflict")
 // ErrInvalidNotes is returned for notes that are not valid UTF-8 text or contain a NUL byte,
 // which PostgreSQL text columns reject.
 var ErrInvalidNotes = errors.New("notes must be utf-8 text without NUL bytes")
+
+// ValidNotes reports whether notes can be stored as text by both engines: PostgreSQL rejects
+// invalid UTF-8 and NUL bytes that SQLite would keep.
+func ValidNotes(notes string) bool {
+	return utf8.ValidString(notes) && !strings.ContainsRune(notes, 0)
+}
 
 // ErrInvalidZKPayload is returned when a ZK-prefixed value has invalid format.
 var ErrInvalidZKPayload = errors.New("invalid ZK payload: must be $ZK$ followed by valid base64 of encrypted data")

@@ -58,10 +58,12 @@
                 <input type="hidden" name="is_binary" value="true">
                 {{end}}
             </div>
+            {{/* html drops the first newline after the start tag, so this one keeps a value's own leading newline */}}
             <textarea id="value" name="value" placeholder="Enter value..."
                       {{if not .IsNew}}autofocus{{end}}
                       oninput="var e=document.getElementById('form-error');if(e)e.remove();var s=document.getElementById('save-btn');if(s)s.style.display='';var f=document.getElementById('force-btn');if(f)f.style.display='none'"
-                      required>{{.Value}}</textarea>
+                      required>
+{{.Value}}</textarea>
         </div>
         {{if .NotesField}}
         {{template "notes-field" .}}

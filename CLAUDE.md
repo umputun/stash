@@ -172,7 +172,7 @@ for ev := range sub.Events() {
 POST   /audit/query              # query audit log (requires admin, JSON body with filters)
 ```
 
-Audit logging is enabled with `--audit.enabled`. Tracks read, create, update, delete actions on /kv/* routes.
+Audit logging is enabled with `--audit.enabled`. Tracks read, create, update, delete actions on /kv/* and /notes/* routes.
 Query filters: key (prefix with `*`), actor, actor_type, action, result, from, to, limit.
 
 ## Web UI Routes

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -723,6 +724,47 @@ func TestStore_Migration(t *testing.T) {
 		keys, err := store.List(t.Context(), enum.SecretsFilterAll)
 		require.NoError(t, err)
 		assert.Len(t, keys, 2)
+	})
+
+	t.Run("postgres/add notes column when another schema already has it", func(t *testing.T) {
+		// pins the column lookup matching a kv table in another schema and skipping this one's migration
+		admin, err := sqlx.Connect("pgx", pgConnString)
+		require.NoError(t, err)
+		cleanup := func() {
+			_, _ = admin.Exec(`DROP SCHEMA IF EXISTS mig_other CASCADE`)
+			_, _ = admin.Exec(`DROP SCHEMA IF EXISTS mig_legacy CASCADE`)
+		}
+		cleanup()
+		t.Cleanup(func() { _ = admin.Close() })
+		t.Cleanup(cleanup)
+		for _, stmt := range []string{
+			`CREATE SCHEMA mig_other`,
+			`CREATE TABLE mig_other.kv (key TEXT PRIMARY KEY, notes TEXT NOT NULL DEFAULT '')`,
+			`CREATE SCHEMA mig_legacy`,
+			`CREATE TABLE mig_legacy.kv (key TEXT PRIMARY KEY, value BYTEA NOT NULL, format TEXT NOT NULL DEFAULT 'text',
+				created_at TIMESTAMP DEFAULT NOW(), updated_at TIMESTAMP DEFAULT NOW())`,
+			`INSERT INTO mig_legacy.kv (key, value) VALUES ('legacy-key', 'legacy-value')`,
+		} {
+			_, err = admin.Exec(stmt)
+			require.NoError(t, err)
+		}
+
+		connURL, err := url.Parse(pgConnString)
+		require.NoError(t, err)
+		q := connURL.Query()
+		q.Set("search_path", "mig_legacy")
+		connURL.RawQuery = q.Encode()
+
+		st, err := New(connURL.String())
+		require.NoError(t, err)
+		defer st.Close()
+
+		entry, err := st.GetEntry(t.Context(), "legacy-key")
+		require.NoError(t, err)
+		assert.Equal(t, "legacy-value", string(entry.Value))
+		assert.Empty(t, entry.Notes)
+		_, err = st.SetNotes(t.Context(), "legacy-key", "migrated", time.Time{})
+		require.NoError(t, err)
 	})
 
 	t.Run("sqlite/already migrated", func(t *testing.T) {

@@ -942,7 +942,8 @@ func TestRunRestore(t *testing.T) {
 
 	// commit test keys
 	author := git.DefaultAuthor()
-	require.NoError(t, gitStore.Commit(git.CommitRequest{Key: "app/key1", Value: []byte("value1"), Operation: "set", Author: author}))
+	require.NoError(t, gitStore.Commit(git.CommitRequest{Key: "app/key1", Value: []byte("value1"), Operation: "set",
+		Notes: "rotated monthly", Author: author}))
 	require.NoError(t, gitStore.Commit(git.CommitRequest{Key: "app/key2", Value: []byte("value2"), Operation: "set", Author: author}))
 	require.NoError(t, gitStore.Commit(git.CommitRequest{Key: "config/db", Value: []byte("postgres://localhost"), Operation: "set", Author: author}))
 
@@ -964,9 +965,10 @@ func TestRunRestore(t *testing.T) {
 	require.NoError(t, err)
 	defer kvStore.Close()
 
-	val1, err := kvStore.Get(t.Context(), "app/key1")
+	entry1, err := kvStore.GetEntry(t.Context(), "app/key1")
 	require.NoError(t, err)
-	assert.Equal(t, "value1", string(val1))
+	assert.Equal(t, "value1", string(entry1.Value))
+	assert.Equal(t, "rotated monthly", entry1.Notes)
 
 	val2, err := kvStore.Get(t.Context(), "app/key2")
 	require.NoError(t, err)
@@ -975,6 +977,42 @@ func TestRunRestore(t *testing.T) {
 	val3, err := kvStore.Get(t.Context(), "config/db")
 	require.NoError(t, err)
 	assert.Equal(t, "postgres://localhost", string(val3))
+}
+
+func TestRunRestore_InvalidNotesFailBeforeClearing(t *testing.T) {
+	// pins restore clearing the database and then skipping a key the store refused for its notes
+	tmpDir := t.TempDir()
+	gitPath := filepath.Join(tmpDir, ".history")
+	dbPath := filepath.Join(tmpDir, "test.db")
+
+	gitStore, err := git.New(git.Config{Path: gitPath, Branch: "master"})
+	require.NoError(t, err)
+	require.NoError(t, gitStore.Commit(git.CommitRequest{Key: "app/bad", Value: []byte("v"), Operation: "set",
+		Notes: "a\x00b", Author: git.DefaultAuthor()}))
+	headRef, err := gitStore.Head()
+	require.NoError(t, err)
+
+	existing, err := store.New(dbPath)
+	require.NoError(t, err)
+	_, _, err = existing.Set(t.Context(), "keep/me", store.Write{Value: []byte("still-here"), Format: "text"})
+	require.NoError(t, err)
+	require.NoError(t, existing.Close())
+
+	opts.DB = dbPath
+	opts.Git.Path = gitPath
+	opts.Git.Branch = "master"
+	opts.RestoreCmd.Rev = headRef
+
+	err = runRestore(t.Context())
+	require.ErrorIs(t, err, store.ErrInvalidNotes)
+	assert.Contains(t, err.Error(), "app/bad")
+
+	st, err := store.New(dbPath)
+	require.NoError(t, err)
+	defer st.Close()
+	val, err := st.Get(t.Context(), "keep/me")
+	require.NoError(t, err)
+	assert.Equal(t, "still-here", string(val))
 }
 
 func TestRunRestore_InvalidRevision(t *testing.T) {
@@ -2883,7 +2921,8 @@ func TestRunServer_GitURLSyncsFromDatabase(t *testing.T) {
 	dbPath := filepath.Join(tmpDir, "test.db")
 	db, err := store.New(dbPath)
 	require.NoError(t, err)
-	_, _, err = db.Set(t.Context(), "app/a", store.Write{Value: []byte("new"), Format: "json"})
+	notes := "owned by the platform team"
+	_, _, err = db.Set(t.Context(), "app/a", store.Write{Value: []byte("new"), Format: "json", Notes: &notes})
 	require.NoError(t, err)
 	_, _, err = db.Set(t.Context(), "app/b", store.Write{Value: []byte("b"), Format: "text"})
 	require.NoError(t, err)
@@ -2904,7 +2943,7 @@ func TestRunServer_GitURLSyncsFromDatabase(t *testing.T) {
 	require.NoError(t, err)
 	all, err := gs.ReadAll()
 	require.NoError(t, err)
-	assert.Equal(t, map[string]git.KeyValue{"app/a": {Value: []byte("new"), Format: "json"},
+	assert.Equal(t, map[string]git.KeyValue{"app/a": {Value: []byte("new"), Format: "json", Notes: notes},
 		"app/b": {Value: []byte("b"), Format: "text"}}, all)
 
 	fromRemote, err := git.New(git.Config{Path: filepath.Join(t.TempDir(), "fresh"), URL: bare})

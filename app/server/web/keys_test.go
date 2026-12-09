@@ -133,8 +133,11 @@ func TestHandler_HandleKeyView_PermissionDenied(t *testing.T) {
 func TestHandler_HandleKeyEdit(t *testing.T) {
 	st := &mocks.KVStoreMock{
 		GetEntryFunc: func(_ context.Context, key string) (store.Entry, error) {
-			if key == "editkey" {
+			switch key {
+			case "editkey":
 				return store.Entry{Value: []byte("editvalue"), Format: "text", UpdatedAt: time.Now()}, nil
+			case "newline":
+				return store.Entry{Value: []byte("\nfirst line"), Format: "text", UpdatedAt: time.Now()}, nil
 			}
 			return store.Entry{}, store.ErrNotFound
 		},
@@ -155,6 +158,16 @@ func TestHandler_HandleKeyEdit(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Contains(t, rec.Body.String(), "editvalue")
 		assert.Contains(t, rec.Body.String(), `class="modal-body value-sized" style="--value-cols: 9"`)
+	})
+
+	t.Run("value keeps a leading newline", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/web/keys/edit/newline", http.NoBody)
+		req.SetPathValue("key", "newline")
+		rec := httptest.NewRecorder()
+		h.handleKeyEdit(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "required>\n\nfirst line</textarea>")
 	})
 
 	t.Run("not found", func(t *testing.T) {
@@ -1414,7 +1427,7 @@ func TestHandler_Notes(t *testing.T) {
 		}
 	}
 	readWrite := func(string, string, bool) bool { return true }
-	writeOnly := func(_, _ string, write bool) bool { return write }
+	readOnly := func(_, _ string, write bool) bool { return !write }
 	newHandler := func(t *testing.T, st *mocks.KVStoreMock, perm func(string, string, bool) bool) (*Handler, *[]git.CommitRequest) {
 		t.Helper()
 		gitSvc, reqs := recordingGit()
@@ -1472,7 +1485,7 @@ func TestHandler_Notes(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "/web/notes/k1")
 	})
 
-	t.Run("edit shows notes field to reader", func(t *testing.T) {
+	t.Run("edit shows notes field", func(t *testing.T) {
 		h, _ := newHandler(t, newStore(), readWrite)
 		rec := httptest.NewRecorder()
 		h.handleKeyEdit(rec, request(http.MethodGet, "/web/keys/edit/k1", "k1", nil))
@@ -1480,15 +1493,6 @@ func TestHandler_Notes(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), `name="notes"`)
 		assert.Contains(t, rec.Body.String(), "stored note")
 		assert.Contains(t, rec.Body.String(), strconv.FormatInt(version.UnixNano(), 10))
-	})
-
-	t.Run("edit hides notes from write-only user", func(t *testing.T) {
-		h, _ := newHandler(t, newStore(), writeOnly)
-		rec := httptest.NewRecorder()
-		h.handleKeyEdit(rec, request(http.MethodGet, "/web/keys/edit/k1", "k1", nil))
-		assert.Equal(t, http.StatusOK, rec.Code)
-		assert.NotContains(t, rec.Body.String(), `name="notes"`)
-		assert.NotContains(t, rec.Body.String(), "stored note")
 	})
 
 	t.Run("create stores and commits notes", func(t *testing.T) {
@@ -1562,27 +1566,19 @@ func TestHandler_Notes(t *testing.T) {
 		assert.Equal(t, "kept note", (*reqs)[0].Notes)
 	})
 
-	t.Run("update conflict shows server notes only to reader", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			perm func(string, string, bool) bool
-			want bool
-		}{{name: "reader", perm: readWrite, want: true}, {name: "write-only", perm: writeOnly, want: false}} {
-			t.Run(tc.name, func(t *testing.T) {
-				st := newStore()
-				st.SetWithVersionFunc = func(context.Context, string, store.Write, time.Time) (string, error) {
-					return "", &store.ConflictError{Info: store.ConflictInfo{CurrentValue: []byte("server value"),
-						CurrentFormat: "text", CurrentNotes: "server note"}}
-				}
-				h, _ := newHandler(t, st, tc.perm)
-				rec := httptest.NewRecorder()
-				values := url.Values{"value": {"mine"}, "format": {"text"}, "notes": {"my note"}, "updated_at": {"1"}}
-				h.handleKeyUpdate(rec, request(http.MethodPut, "/web/keys/k1", "k1", values))
-				assert.Equal(t, http.StatusOK, rec.Code)
-				assert.Contains(t, rec.Body.String(), "my note")
-				assert.Equal(t, tc.want, strings.Contains(rec.Body.String(), "server note"))
-			})
+	t.Run("update conflict shows server notes", func(t *testing.T) {
+		st := newStore()
+		st.SetWithVersionFunc = func(context.Context, string, store.Write, time.Time) (string, error) {
+			return "", &store.ConflictError{Info: store.ConflictInfo{CurrentValue: []byte("server value"),
+				CurrentFormat: "text", CurrentNotes: "server note"}}
 		}
+		h, _ := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		values := url.Values{"value": {"mine"}, "format": {"text"}, "notes": {"my note"}, "updated_at": {"1"}}
+		h.handleKeyUpdate(rec, request(http.MethodPut, "/web/keys/k1", "k1", values))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "my note")
+		assert.Contains(t, rec.Body.String(), "server note")
 	})
 
 	t.Run("revision shows notes", func(t *testing.T) {
@@ -1648,8 +1644,8 @@ func TestHandler_Notes(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "placeholder=\"Optional notes...\">\n\nfirst line</textarea>")
 	})
 
-	t.Run("notes form requires read and write", func(t *testing.T) {
-		h, _ := newHandler(t, newStore(), writeOnly)
+	t.Run("notes form requires write", func(t *testing.T) {
+		h, _ := newHandler(t, newStore(), readOnly)
 		rec := httptest.NewRecorder()
 		h.handleNotesEdit(rec, request(http.MethodGet, "/web/notes/k1", "k1", nil))
 		assert.Equal(t, http.StatusForbidden, rec.Code)
@@ -1691,28 +1687,20 @@ func TestHandler_Notes(t *testing.T) {
 	})
 
 	t.Run("notes update conflict", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			perm func(string, string, bool) bool
-			want bool
-		}{{name: "reader", perm: readWrite, want: true}, {name: "write-only", perm: writeOnly, want: false}} {
-			t.Run(tc.name, func(t *testing.T) {
-				st := newStore()
-				st.SetNotesFunc = func(context.Context, string, string, time.Time) (store.Entry, error) {
-					return store.Entry{}, &store.ConflictError{Info: store.ConflictInfo{CurrentNotes: "server note", CurrentVersion: version}}
-				}
-				h, reqs := newHandler(t, st, tc.perm)
-				rec := httptest.NewRecorder()
-				values := url.Values{"notes": {"my note"}, "updated_at": {"1"}}
-				h.handleNotesUpdate(rec, request(http.MethodPut, "/web/notes/k1", "k1", values))
-				assert.Equal(t, http.StatusOK, rec.Code)
-				assert.Equal(t, "#modal-content", rec.Header().Get("HX-Retarget"))
-				assert.Contains(t, rec.Body.String(), "Conflict detected")
-				assert.Contains(t, rec.Body.String(), "my note")
-				assert.Equal(t, tc.want, strings.Contains(rec.Body.String(), "server note"))
-				assert.Empty(t, *reqs)
-			})
+		st := newStore()
+		st.SetNotesFunc = func(context.Context, string, string, time.Time) (store.Entry, error) {
+			return store.Entry{}, &store.ConflictError{Info: store.ConflictInfo{CurrentNotes: "server note", CurrentVersion: version}}
 		}
+		h, reqs := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		values := url.Values{"notes": {"my note"}, "updated_at": {"1"}}
+		h.handleNotesUpdate(rec, request(http.MethodPut, "/web/notes/k1", "k1", values))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "#modal-content", rec.Header().Get("HX-Retarget"))
+		assert.Contains(t, rec.Body.String(), "Conflict detected")
+		assert.Contains(t, rec.Body.String(), "my note")
+		assert.Contains(t, rec.Body.String(), "server note")
+		assert.Empty(t, *reqs)
 	})
 
 	t.Run("notes update with invalid notes re-renders the notes form", func(t *testing.T) {
