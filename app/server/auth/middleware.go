@@ -44,8 +44,8 @@ func (s *Service) SessionMiddleware(loginURL string) func(http.Handler) http.Han
 // Returns 401/403 if not authorized.
 // Public access (token="*") is checked first and allows unauthenticated requests.
 // List and subscribe routes only require a valid principal; their handlers filter per key.
-// The middleware must be mounted on the kv route group so the matched pattern and path
-// values are available.
+// The middleware must be mounted on the kv and notes route groups so the matched pattern and
+// path values are available.
 func (s *Service) TokenMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key, principalOnly := s.requestKey(r)

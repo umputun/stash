@@ -23,11 +23,23 @@ func newLogger(auditStore Store, authSvc Auth) *logger {
 }
 
 // middleware returns HTTP middleware that logs audit entries after handler completes.
-// Applies only to /kv/* routes. Logs read, create, update, delete actions based on method.
+// Applies only to /kv/* and /notes/* routes; a notes request is logged against its key.
+// Logs read, create, update, delete actions based on method.
 func (a *logger) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// only audit /kv/* routes (not /kv or /kv/ list operations)
 		path := r.URL.Path
+		if notesKey, ok := strings.CutPrefix(path, "/notes/"); ok {
+			rc := newResponseCapture(w)
+			next.ServeHTTP(rc, r)
+			entry := a.buildEntry(r, rc, store.NormalizeKey(notesKey))
+			entry.ValueSize = nil // the response body is the notes, not the key's value
+			if err := a.store.LogAudit(r.Context(), entry); err != nil {
+				log.Printf("[WARN] failed to log audit entry: %v", err)
+			}
+			return
+		}
+
+		// only audit /kv/* routes (not /kv or /kv/ list operations)
 		if !strings.HasPrefix(path, "/kv/") && path != "/kv" {
 			next.ServeHTTP(w, r)
 			return

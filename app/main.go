@@ -325,6 +325,13 @@ func runRestore(ctx context.Context) error {
 		}
 	}
 
+	// a commit not written by stash can carry notes the store refuses, dropping that key after the clear
+	for key, kv := range kvPairs {
+		if !store.ValidNotes(kv.Notes) {
+			return fmt.Errorf("repository key %q has notes the store cannot hold: %w", key, store.ErrInvalidNotes)
+		}
+	}
+
 	// initialize database store
 	kvStore, dbErr := store.New(opts.DB, storeOpts...)
 	if dbErr != nil {
@@ -344,10 +351,10 @@ func runRestore(ctx context.Context) error {
 	}
 	log.Printf("[INFO] cleared %d existing keys", len(existingKeys))
 
-	// insert all key-value pairs from git with their formats
+	// insert all key-value pairs from git with their formats and notes
 	var restored int
 	for key, kv := range kvPairs {
-		if _, setErr := kvStore.Set(ctx, key, kv.Value, kv.Format); setErr != nil {
+		if _, _, setErr := kvStore.Set(ctx, key, store.Write{Value: kv.Value, Format: kv.Format, Notes: &kv.Notes}); setErr != nil {
 			log.Printf("[WARN] failed to restore key %s: %v", key, setErr)
 			continue
 		}
@@ -524,14 +531,14 @@ func syncGit(ctx context.Context, kv *store.Store, gs *git.Store) error {
 	}
 	want := make(map[string]git.KeyValue, len(keys))
 	for _, k := range keys {
-		value, format, getErr := kv.GetWithFormat(ctx, k.Key)
+		entry, getErr := kv.GetEntry(ctx, k.Key)
 		if errors.Is(getErr, store.ErrSecretsNotConfigured) {
 			return fmt.Errorf("git sync cannot read secret %q: --secrets.key is required", k.Key)
 		}
 		if getErr != nil {
 			return fmt.Errorf("git sync cannot read %q: %w", k.Key, getErr)
 		}
-		want[k.Key] = git.KeyValue{Value: value, Format: format}
+		want[k.Key] = git.KeyValue{Value: entry.Value, Format: entry.Format, Notes: entry.Notes}
 	}
 
 	res, err := gs.Sync(want)

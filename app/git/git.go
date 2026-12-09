@@ -51,10 +51,11 @@ func DefaultAuthor() Author {
 	return Author{Name: "stash", Email: "stash@localhost"}
 }
 
-// KeyValue holds a key's value and format metadata.
+// KeyValue holds a key's value with its format and notes.
 type KeyValue struct {
 	Value  []byte
 	Format string
+	Notes  string
 }
 
 // HistoryEntry represents a single revision of a key.
@@ -64,6 +65,7 @@ type HistoryEntry struct {
 	Author    string    `json:"author"`
 	Operation string    `json:"operation"`
 	Format    string    `json:"format"`
+	Notes     string    `json:"notes"`
 	Value     []byte    `json:"value"`
 }
 
@@ -73,7 +75,20 @@ type CommitRequest struct {
 	Value     []byte
 	Operation string
 	Format    string
+	Notes     string
 	Author    Author
+}
+
+// notesMarker starts the notes block that ends a commit message; the text after it is the
+// note verbatim.
+const notesMarker = "\n\nnotes:\n"
+
+// commitMeta is the metadata a commit message carries.
+type commitMeta struct {
+	key       string
+	operation string
+	format    string
+	notes     string
 }
 
 // Config holds git repository configuration
@@ -454,13 +469,16 @@ func (s *Store) commitLocked(req CommitRequest) error {
 	// commit with metadata including format
 	msg := fmt.Sprintf("%s %s\n\ntimestamp: %s\noperation: %s\nkey: %s\nformat: %s",
 		req.Operation, req.Key, now.Format(time.RFC3339), req.Operation, req.Key, format)
+	if req.Notes != "" {
+		msg += notesMarker + req.Notes
+	}
 
 	opts := &git.CommitOptions{Author: &object.Signature{Name: req.Author.Name, Email: req.Author.Email, When: now}}
 	_, commitErr := wt.Commit(msg, opts)
 	if errors.Is(commitErr, git.ErrEmptyCommit) {
-		// the value is unchanged; format lives only in the commit message, so a format change
-		// still needs a commit of its own
-		if s.getFileFormat(req.Key) == format {
+		// the value is unchanged; format and notes live only in the commit message, so a change
+		// to either still needs a commit of its own
+		if meta := s.keyMeta(req.Key, plumbing.ZeroHash); meta.format == format && meta.notes == req.Notes {
 			return nil
 		}
 		opts.AllowEmptyCommits = true
@@ -666,7 +684,7 @@ func (s *Store) replayLocked(local, remote *object.Commit) error {
 	}
 	var pending []*object.Commit // newest first
 	for c := local; c.Hash != bases[0].Hash; {
-		if c.NumParents() != 1 || s.validateKey(s.parseKeyFromCommit(c.Message)) != nil {
+		if c.NumParents() != 1 || s.validateKey(s.parseCommit(c.Message).key) != nil {
 			return fmt.Errorf("%w: local %s, remote %s", ErrDiverged, local.Hash, remote.Hash)
 		}
 		pending = append(pending, c)
@@ -698,9 +716,10 @@ func (s *Store) replayLocked(local, remote *object.Commit) error {
 }
 
 func (s *Store) replayCommit(wt *git.Worktree, c *object.Commit) error {
-	key := s.parseKeyFromCommit(c.Message)
+	meta := s.parseCommit(c.Message)
+	key := meta.key
 	var err error
-	if s.parseOperationFromCommit(c.Message) == "delete" {
+	if meta.operation == "delete" {
 		_, err = s.removeKeyFile(wt, s.keyToPath(key))
 	} else {
 		err = s.stageStoredValue(wt, c, key)
@@ -888,9 +907,9 @@ func (s *Store) Checkout(rev string) error {
 	return nil
 }
 
-// ReadAll reads all key-value pairs of the HEAD commit with their formats, so uncommitted
-// worktree changes are ignored. Format comes from the newest commit for each key, "text" when
-// that commit has none.
+// ReadAll reads all key-value pairs of the HEAD commit with their formats and notes, so
+// uncommitted worktree changes are ignored. Format and notes come from the newest commit for each
+// key, "text" and empty when that commit has none.
 func (s *Store) ReadAll() (map[string]KeyValue, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -899,7 +918,7 @@ func (s *Store) ReadAll() (map[string]KeyValue, error) {
 	if err != nil {
 		return nil, err
 	}
-	formats := s.keyFormats()
+	metas := s.keyMetas()
 
 	result := make(map[string]KeyValue, len(stored))
 	for key, content := range stored {
@@ -907,18 +926,18 @@ func (s *Store) ReadAll() (map[string]KeyValue, error) {
 		if decErr != nil {
 			return nil, decErr
 		}
-		format, ok := formats[key]
-		if !ok {
-			format = "text"
+		meta := metas[key]
+		if meta.format == "" {
+			meta.format = "text"
 		}
-		result[key] = KeyValue{Value: value, Format: format}
+		result[key] = KeyValue{Value: value, Format: meta.format, Notes: meta.notes}
 	}
 	return result, nil
 }
 
 // SyncResult describes what Sync changed.
 type SyncResult struct {
-	Updated int // keys committed with a new value or format
+	Updated int // keys committed with a new value, format or notes
 	Deleted int // keys removed because the database no longer has them
 	Skipped int // keys whose file name the filesystem cannot hold
 }
@@ -936,7 +955,7 @@ func (s *Store) Sync(want map[string]KeyValue) (SyncResult, error) {
 	if err != nil {
 		return SyncResult{}, err
 	}
-	formats := s.keyFormats()
+	metas := s.keyMetas()
 
 	var skipped []string
 	keep := map[string]bool{} // stored files a skipped key may own
@@ -970,19 +989,11 @@ func (s *Store) Sync(want map[string]KeyValue) (SyncResult, error) {
 		if kv.Format == "" {
 			kv.Format = "text"
 		}
-		// a stored value that does not decode, such as a secret encrypted with a rotated-out key,
-		// is replaced by the database value rather than stopping the sync
-		if content, ok := stored[key]; ok {
-			current, decErr := s.decodeValue(key, content)
-			format, found := formats[key]
-			if !found {
-				format = "text"
-			}
-			if decErr == nil && bytes.Equal(current, kv.Value) && format == kv.Format {
-				continue
-			}
+		if content, ok := stored[key]; ok && s.storedMatches(key, content, metas[key], kv) {
+			continue
 		}
-		req := CommitRequest{Key: key, Value: kv.Value, Operation: "sync", Format: kv.Format, Author: DefaultAuthor()}
+		req := CommitRequest{Key: key, Value: kv.Value, Operation: "sync", Format: kv.Format, Notes: kv.Notes,
+			Author: DefaultAuthor()}
 		err := s.commitLocked(req)
 		if s.unrepresentable(err) {
 			// the value file is written before staging, so nothing of this key reaches the next commit
@@ -996,6 +1007,20 @@ func (s *Store) Sync(want map[string]KeyValue) (SyncResult, error) {
 		res.Updated++
 	}
 	return res, nil
+}
+
+// storedMatches reports whether the stored content and the key's last commit metadata already
+// hold kv. A stored value that does not decode, such as a secret encrypted with a rotated-out key,
+// never matches, so the sync replaces it with the database value rather than stopping.
+func (s *Store) storedMatches(key string, content []byte, meta commitMeta, kv KeyValue) bool {
+	current, err := s.decodeValue(key, content)
+	if err != nil {
+		return false
+	}
+	if meta.format == "" {
+		meta.format = "text"
+	}
+	return bytes.Equal(current, kv.Value) && meta.format == kv.Format && meta.notes == kv.Notes
 }
 
 // headTree returns the stored value of every key in the HEAD commit, as written to the
@@ -1084,17 +1109,18 @@ func (s *Store) rawHistory(key string, limit int) ([]HistoryEntry, error) {
 			log.Printf("[WARN] git history iteration error for key %q: %v", key, iterErr)
 			break
 		}
-		if s.storedKey(s.parseKeyFromCommit(commit.Message)) != want {
+		meta := s.parseCommit(commit.Message)
+		if s.storedKey(meta.key) != want {
 			continue
 		}
 
-		// extract metadata from commit
 		entry := HistoryEntry{
 			Hash:      commit.Hash.String()[:7],
 			Timestamp: commit.Author.When,
 			Author:    commit.Author.Name,
-			Operation: s.parseOperationFromCommit(commit.Message),
-			Format:    s.parseFormatFromCommit(commit.Message),
+			Operation: meta.operation,
+			Format:    meta.format,
+			Notes:     meta.notes,
 		}
 
 		// get file content at this commit (may be missing for delete commits)
@@ -1130,27 +1156,28 @@ func (s *Store) getFileContentAtCommit(commit *object.Commit, filePath string) [
 	return []byte(content)
 }
 
-// GetRevision returns value and format at specific revision.
-func (s *Store) GetRevision(key, rev string) ([]byte, string, error) {
+// GetRevision returns the key's value, format and notes at a specific revision. Format and notes
+// come from the key's newest commit at or before the revision, never from another key's commit.
+func (s *Store) GetRevision(key, rev string) (KeyValue, error) {
 	if err := s.validateKey(key); err != nil {
-		return nil, "", err
+		return KeyValue{}, err
 	}
 
-	content, format, err := s.rawRevision(key, rev)
+	content, meta, err := s.rawRevision(key, rev)
 	if err != nil {
-		return nil, "", err
+		return KeyValue{}, err
 	}
 
 	// decryption runs outside the store lock, as in History
 	value, err := s.decodeValue(key, content)
 	if err != nil {
-		return nil, "", err
+		return KeyValue{}, err
 	}
-	return value, format, nil
+	return KeyValue{Value: value, Format: meta.format, Notes: meta.notes}, nil
 }
 
-// rawRevision reads the stored value and format at a revision under the store lock.
-func (s *Store) rawRevision(key, rev string) ([]byte, string, error) {
+// rawRevision reads the stored value and the key's metadata at a revision under the store lock.
+func (s *Store) rawRevision(key, rev string) ([]byte, commitMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -1159,75 +1186,78 @@ func (s *Store) rawRevision(key, rev string) ([]byte, string, error) {
 	// resolve revision to commit hash
 	hash, err := s.repo.ResolveRevision(plumbing.Revision(rev))
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to resolve revision %s: %w", rev, err)
+		return nil, commitMeta{}, fmt.Errorf("failed to resolve revision %s: %w", rev, err)
 	}
 
 	// get commit object
 	commit, err := s.repo.CommitObject(*hash)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to get commit: %w", err)
+		return nil, commitMeta{}, fmt.Errorf("failed to get commit: %w", err)
 	}
 
 	// get file tree at commit
 	tree, err := commit.Tree()
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to get tree: %w", err)
+		return nil, commitMeta{}, fmt.Errorf("failed to get tree: %w", err)
 	}
 
 	// get file content
 	file, err := tree.File(filePath)
 	if err != nil {
-		return nil, "", fmt.Errorf("file not found at revision %s: %w", rev, err)
+		return nil, commitMeta{}, fmt.Errorf("file not found at revision %s: %w", rev, err)
 	}
 
 	content, err := file.Contents()
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to read file: %w", err)
+		return nil, commitMeta{}, fmt.Errorf("failed to read file: %w", err)
 	}
 
-	return []byte(content), s.parseFormatFromCommit(commit.Message), nil
+	return []byte(content), s.keyMeta(key, *hash), nil
 }
 
-// getFileFormat returns the format from the newest commit for key, "text" if there is none.
-func (s *Store) getFileFormat(key string) string {
-	logIter, err := s.repo.Log(&git.LogOptions{})
+// keyMeta returns the metadata of the newest commit for key reachable from the commit from,
+// HEAD when from is zero; format is "text" when there is no such commit.
+func (s *Store) keyMeta(key string, from plumbing.Hash) commitMeta {
+	none := commitMeta{format: "text"}
+	logIter, err := s.repo.Log(&git.LogOptions{From: from})
 	if err != nil {
-		return "text"
+		return none
 	}
 	defer logIter.Close()
 
-	format, want := "text", s.storedKey(key)
+	found, want := none, s.storedKey(key)
 	_ = logIter.ForEach(func(commit *object.Commit) error {
-		if s.storedKey(s.parseKeyFromCommit(commit.Message)) != want {
+		meta := s.parseCommit(commit.Message)
+		if s.storedKey(meta.key) != want {
 			return nil
 		}
-		format = s.parseFormatFromCommit(commit.Message)
+		found = meta
 		return storer.ErrStop
 	})
-	return format
+	return found
 }
 
-// keyFormats returns the format of every stored key from its newest commit, in one log walk.
-func (s *Store) keyFormats() map[string]string {
-	formats := map[string]string{}
+// keyMetas returns the metadata of every stored key from its newest commit, in one log walk.
+func (s *Store) keyMetas() map[string]commitMeta {
+	metas := map[string]commitMeta{}
 	logIter, err := s.repo.Log(&git.LogOptions{})
 	if err != nil {
-		return formats
+		return metas
 	}
 	defer logIter.Close()
 
 	_ = logIter.ForEach(func(commit *object.Commit) error {
-		key := s.parseKeyFromCommit(commit.Message)
-		if key == "" {
+		meta := s.parseCommit(commit.Message)
+		if meta.key == "" {
 			return nil
 		}
-		key = s.storedKey(key)
-		if _, seen := formats[key]; !seen {
-			formats[key] = s.parseFormatFromCommit(commit.Message)
+		key := s.storedKey(meta.key)
+		if _, seen := metas[key]; !seen {
+			metas[key] = meta
 		}
 		return nil
 	})
-	return formats
+	return metas
 }
 
 // storedKey returns the key as ReadAll derives it from the stored file. go-git cleans the path
@@ -1239,41 +1269,33 @@ func (s *Store) storedKey(key string) string {
 	return s.pathToKey(path.Clean(s.keyToPath(key)))
 }
 
-// parseKeyFromCommit extracts the key from the "key: <value>" line of a commit message,
-// empty if there is none.
-func (s *Store) parseKeyFromCommit(message string) string {
-	for line := range strings.SplitSeq(message, "\n") {
-		if key, found := strings.CutPrefix(line, "key: "); found {
-			return key
+// parseCommit extracts the metadata of a commit message. Key, operation and format come only
+// from the part above the notes block, so note text cannot pose as metadata; the first line of
+// each kind wins. Format defaults to "text", and operation to the message's first word.
+func (s *Store) parseCommit(message string) commitMeta {
+	head, notes, _ := strings.Cut(message, notesMarker)
+	meta := commitMeta{notes: notes}
+	for line := range strings.SplitSeq(head, "\n") {
+		if v, ok := strings.CutPrefix(line, "key: "); ok && meta.key == "" {
+			meta.key = v
+		}
+		if v, ok := strings.CutPrefix(line, "operation: "); ok && meta.operation == "" {
+			meta.operation = v
+		}
+		if v, ok := strings.CutPrefix(line, "format: "); ok && meta.format == "" {
+			meta.format = v
 		}
 	}
-	return ""
-}
-
-// parseFormatFromCommit extracts format value from commit message metadata.
-// looks for "format: <value>" line in commit message, returns "text" if not found.
-func (s *Store) parseFormatFromCommit(message string) string {
-	for line := range strings.SplitSeq(message, "\n") {
-		if format, found := strings.CutPrefix(line, "format: "); found {
-			return format
+	if meta.format == "" {
+		meta.format = "text"
+	}
+	if meta.operation == "" {
+		meta.operation = "unknown"
+		if parts := strings.Fields(head); len(parts) > 0 {
+			meta.operation = parts[0]
 		}
 	}
-	return "text"
-}
-
-// parseOperationFromCommit extracts operation from commit message metadata.
-// looks for "operation: <value>" line, or parses first word of commit message.
-func (s *Store) parseOperationFromCommit(message string) string {
-	for line := range strings.SplitSeq(message, "\n") {
-		if op, found := strings.CutPrefix(line, "operation: "); found {
-			return op
-		}
-	}
-	// fallback: first word of commit message (e.g., "set", "delete")
-	if parts := strings.Fields(message); len(parts) > 0 {
-		return parts[0]
-	}
-	return "unknown"
+	return meta
 }
 
 // keyToPath converts a key to a file path with .val suffix

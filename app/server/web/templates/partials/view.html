@@ -23,6 +23,12 @@
         <div class="value-display value-content highlighted-code">{{.HighlightedVal}}</div>
         {{end}}
     </div>
+    {{if .Notes}}
+    <div class="form-group">
+        <label>Notes</label>
+        <div class="value-display notes-display">{{.Notes}}</div>
+    </div>
+    {{end}}
 </div>
 <div class="modal-footer">
     {{if .GitEnabled}}
@@ -37,6 +43,12 @@
             hx-get="{{.BaseURL}}/web/keys/edit/{{.Key | urlEncode}}"
             hx-target="#modal-content"
             hx-swap="innerHTML">Edit</button>
+    {{end}}
+    {{if and .CanWrite .ZKEncrypted}}
+    <button type="button" id="edit-notes-btn" class="btn btn-primary"
+            hx-get="{{.BaseURL}}/web/notes/{{.Key | urlEncode}}"
+            hx-target="#modal-content"
+            hx-swap="innerHTML">Edit Notes</button>
     {{end}}
 </div>
 {{end}}

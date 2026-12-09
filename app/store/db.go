@@ -156,6 +156,7 @@ func (s *Store) createSchema() error {
 				key TEXT PRIMARY KEY,
 				value BYTEA NOT NULL,
 				format TEXT NOT NULL DEFAULT 'text',
+				notes TEXT NOT NULL DEFAULT '',
 				created_at TIMESTAMP DEFAULT NOW(),
 				updated_at TIMESTAMP DEFAULT NOW()
 			)`
@@ -191,6 +192,7 @@ func (s *Store) createSchema() error {
 				key TEXT PRIMARY KEY,
 				value BLOB NOT NULL,
 				format TEXT NOT NULL DEFAULT 'text',
+				notes TEXT NOT NULL DEFAULT '',
 				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 				updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 			)`
@@ -246,8 +248,24 @@ func (s *Store) migrate() error {
 	if !hasFormat {
 		log.Printf("[INFO] migrating database: adding format column to kv table")
 		alter := "ALTER TABLE kv ADD COLUMN format TEXT NOT NULL DEFAULT 'text'"
-		if _, err := s.db.Exec(alter); err != nil { //nolint:noctx // init-time, no context available
+		if _, err = s.db.Exec(alter); err != nil { //nolint:noctx // init-time, no context available
 			return fmt.Errorf("failed to add format column: %w", err)
+		}
+	}
+
+	hasNotes, err := s.hasColumn("kv", "notes")
+	if err != nil {
+		return fmt.Errorf("failed to check notes column: %w", err)
+	}
+	if !hasNotes {
+		log.Printf("[INFO] migrating database: adding notes column to kv table")
+		alter := "ALTER TABLE kv ADD COLUMN notes TEXT NOT NULL DEFAULT ''"
+		if s.dbType == DBTypePostgres {
+			// instances sharing one database may upgrade at the same time
+			alter = "ALTER TABLE kv ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT ''"
+		}
+		if _, err = s.db.Exec(alter); err != nil { //nolint:noctx // init-time, no context available
+			return fmt.Errorf("failed to add notes column: %w", err)
 		}
 	}
 
@@ -259,9 +277,10 @@ func (s *Store) hasColumn(table, column string) (bool, error) {
 	var query string
 	switch s.dbType {
 	case DBTypePostgres:
+		// to_regclass resolves kv through search_path like the queries do, never another schema's kv
 		query = `SELECT EXISTS (
-			SELECT 1 FROM information_schema.columns
-			WHERE table_name = $1 AND column_name = $2
+			SELECT 1 FROM pg_attribute
+			WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped
 		)`
 	default:
 		// sqlite: use pragma table_info which returns (cid, name, type, notnull, dflt_value, pk)
@@ -390,8 +409,8 @@ func (s *Store) GetInfo(ctx context.Context, key string) (KeyInfo, error) {
 		KeyInfo
 		ValuePrefix []byte `db:"value_prefix"`
 	}
-	query := s.adoptQuery(`SELECT key, length(value) as size, format, created_at, updated_at,
-		SUBSTR(value, 1, 5) as value_prefix FROM kv WHERE key = ?`)
+	query := s.adoptQuery(`SELECT key, length(value) as size, format, notes, notes <> '' as has_notes,
+		created_at, updated_at, SUBSTR(value, 1, 5) as value_prefix FROM kv WHERE key = ?`)
 	err := s.db.GetContext(ctx, &result, query, key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return KeyInfo{}, ErrNotFound
@@ -408,62 +427,121 @@ func (s *Store) GetInfo(ctx context.Context, key string) (KeyInfo, error) {
 	return result.KeyInfo, nil
 }
 
-// Set stores the value for the given key with the specified format.
-// Creates a new key or updates an existing one.
-// If format is empty, defaults to "text".
+// GetEntry retrieves the value, format, notes and version of a key from one row.
+// Returns ErrNotFound if the key does not exist.
 // Returns ErrSecretsNotConfigured if key is a secret path but secrets are not enabled.
-// Returns (true, nil) if a new key was created, (false, nil) if an existing key was updated.
-func (s *Store) Set(ctx context.Context, key string, value []byte, format string) (created bool, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) GetEntry(ctx context.Context, key string) (Entry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
-	// check if trying to store secret without key configured
 	if IsSecret(key) && !s.SecretsEnabled() {
-		return false, ErrSecretsNotConfigured
+		return Entry{}, ErrSecretsNotConfigured
 	}
 
+	var row struct {
+		Value     []byte    `db:"value"`
+		Format    string    `db:"format"`
+		Notes     string    `db:"notes"`
+		UpdatedAt time.Time `db:"updated_at"`
+	}
+	query := s.adoptQuery("SELECT value, format, notes, updated_at FROM kv WHERE key = ?")
+	err := s.db.GetContext(ctx, &row, query, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Entry{}, ErrNotFound
+	}
+	if err != nil {
+		return Entry{}, fmt.Errorf("failed to get key %q: %w", key, err)
+	}
+
+	value, err := s.decryptValue(key, row.Value)
+	if err != nil {
+		return Entry{}, err
+	}
+	return Entry{Value: value, Format: row.Format, Notes: row.Notes, UpdatedAt: row.UpdatedAt}, nil
+}
+
+// decryptValue decrypts a stored secret value; other values and ZK-encrypted ones pass through.
+func (s *Store) decryptValue(key string, stored []byte) ([]byte, error) {
+	if !IsSecret(key) || stash.IsZKEncrypted(stored) {
+		return stored, nil
+	}
+	decrypted, err := s.encryptor.Decrypt(stored)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt key %q: %w", key, err)
+	}
+	return decrypted, nil
+}
+
+// prepareWrite checks a write for key and returns the value to store and its format.
+func (s *Store) prepareWrite(key string, w Write) (storeValue []byte, format string, err error) {
+	if IsSecret(key) && !s.SecretsEnabled() {
+		return nil, "", ErrSecretsNotConfigured
+	}
+	if w.Notes != nil && !ValidNotes(*w.Notes) {
+		return nil, "", ErrInvalidNotes
+	}
+
+	format = w.Format
 	if format == "" {
 		format = "text"
 	}
 
 	// reject invalid ZK payloads in secrets paths
-	if IsSecret(key) && stash.IsZKEncrypted(value) && !stash.IsValidZKPayload(value) {
-		return false, ErrInvalidZKPayload
+	if IsSecret(key) && stash.IsZKEncrypted(w.Value) && !stash.IsValidZKPayload(w.Value) {
+		return nil, "", ErrInvalidZKPayload
 	}
 
 	// encrypt secrets (skip if already ZK-encrypted)
-	storeValue := value
-	if IsSecret(key) && !stash.IsZKEncrypted(value) {
-		var encrypted []byte
-		encrypted, err = s.encryptor.Encrypt(value)
-		if err != nil {
-			return false, fmt.Errorf("failed to encrypt key %q: %w", key, err)
-		}
-		storeValue = encrypted
+	if !IsSecret(key) || stash.IsZKEncrypted(w.Value) {
+		return w.Value, format, nil
+	}
+	encrypted, err := s.encryptor.Encrypt(w.Value)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to encrypt key %q: %w", key, err)
+	}
+	return encrypted, format, nil
+}
+
+// Set stores the value, format and notes for the given key and returns the note stored.
+// Creates a new key or updates an existing one. A nil w.Notes keeps the stored note,
+// and stores an empty one for a new key.
+// Returns ErrSecretsNotConfigured if key is a secret path but secrets are not enabled.
+func (s *Store) Set(ctx context.Context, key string, w Write) (created bool, notes string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	storeValue, format, err := s.prepareWrite(key, w)
+	if err != nil {
+		return false, "", err
 	}
 
 	now := time.Now().UTC()
 
 	// try insert first
-	insertQuery := s.adoptQuery(`INSERT INTO kv (key, value, format, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
-	_, err = s.db.ExecContext(ctx, insertQuery, key, storeValue, format, now, now)
+	if w.Notes != nil {
+		notes = *w.Notes
+	}
+	insertQuery := s.adoptQuery(`INSERT INTO kv (key, value, format, notes, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)`)
+	_, err = s.db.ExecContext(ctx, insertQuery, key, storeValue, format, notes, now, now)
 	if err == nil {
-		log.Printf("[DEBUG] created key %q: %d bytes, format=%s", key, len(value), format)
-		return true, nil
+		log.Printf("[DEBUG] created key %q: %d bytes, format=%s", key, len(w.Value), format)
+		return true, notes, nil
 	}
 
 	// check if it's a unique constraint violation (key exists)
 	if !isUniqueViolation(err) {
-		return false, fmt.Errorf("failed to set key %q: %w", key, err)
+		return false, "", fmt.Errorf("failed to set key %q: %w", key, err)
 	}
 
 	// update existing key
-	updateQuery := s.adoptQuery(`UPDATE kv SET value = ?, format = ?, updated_at = ? WHERE key = ?`)
-	if _, err = s.db.ExecContext(ctx, updateQuery, storeValue, format, now, key); err != nil {
-		return false, fmt.Errorf("failed to update key %q: %w", key, err)
+	updateQuery := s.adoptQuery(`UPDATE kv SET value = ?, format = ?, notes = COALESCE(?, notes), updated_at = ?
+		WHERE key = ? RETURNING notes`)
+	if err = s.db.GetContext(ctx, &notes, updateQuery, storeValue, format, w.Notes, now, key); err != nil {
+		return false, "", fmt.Errorf("failed to update key %q: %w", key, err)
 	}
-	log.Printf("[DEBUG] updated key %q: %d bytes, format=%s", key, len(value), format)
-	return false, nil
+	log.Printf("[DEBUG] updated key %q: %d bytes, format=%s", key, len(w.Value), format)
+	return false, notes, nil
 }
 
 // isUniqueViolation checks if error is a unique constraint violation.
@@ -486,63 +564,97 @@ func isUniqueViolation(err error) bool {
 	return false
 }
 
-// SetWithVersion stores the value only if the key's updated_at matches expectedVersion.
+// SetWithVersion stores the write only if the key's updated_at matches expectedVersion,
+// and returns the note stored after it.
 // Returns *ConflictError with current state if the key was modified since expectedVersion.
 // If expectedVersion is zero, behaves like regular Set (no version check).
 // Returns ErrSecretsNotConfigured if key is a secret path but secrets are not enabled.
-func (s *Store) SetWithVersion(ctx context.Context, key string, value []byte, format string, expectedVersion time.Time) error {
+func (s *Store) SetWithVersion(ctx context.Context, key string, w Write, expectedVersion time.Time) (string, error) {
 	if expectedVersion.IsZero() {
-		_, err := s.Set(ctx, key, value, format)
-		return err
-	}
-
-	// check if trying to store secret without key configured
-	if IsSecret(key) && !s.SecretsEnabled() {
-		return ErrSecretsNotConfigured
+		_, notes, err := s.Set(ctx, key, w)
+		return notes, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if format == "" {
-		format = "text"
-	}
-
-	// reject invalid ZK payloads in secrets paths
-	if IsSecret(key) && stash.IsZKEncrypted(value) && !stash.IsValidZKPayload(value) {
-		return ErrInvalidZKPayload
-	}
-
-	// encrypt secrets (skip if already ZK-encrypted)
-	storeValue := value
-	if IsSecret(key) && !stash.IsZKEncrypted(value) {
-		encrypted, err := s.encryptor.Encrypt(value)
-		if err != nil {
-			return fmt.Errorf("failed to encrypt key %q: %w", key, err)
-		}
-		storeValue = encrypted
+	storeValue, format, err := s.prepareWrite(key, w)
+	if err != nil {
+		return "", err
 	}
 
 	now := time.Now().UTC()
 
 	// atomic update: only succeeds if version matches
-	query := s.adoptQuery(`UPDATE kv SET value = ?, format = ?, updated_at = ? WHERE key = ? AND updated_at = ?`)
-	result, err := s.db.ExecContext(ctx, query, storeValue, format, now, key, expectedVersion)
-	if err != nil {
-		return fmt.Errorf("failed to update key %q: %w", key, err)
-	}
-
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to check affected rows: %w", err)
-	}
-
-	if rows == 0 {
+	var notes string
+	query := s.adoptQuery(`UPDATE kv SET value = ?, format = ?, notes = COALESCE(?, notes), updated_at = ?
+		WHERE key = ? AND updated_at = ? RETURNING notes`)
+	err = s.db.GetContext(ctx, &notes, query, storeValue, format, w.Notes, now, key, expectedVersion)
+	if errors.Is(err, sql.ErrNoRows) {
 		// either key doesn't exist or version mismatch - fetch current state
-		return s.buildConflictError(ctx, key, expectedVersion)
+		return "", s.buildConflictError(ctx, key, expectedVersion)
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to update key %q: %w", key, err)
+	}
+	return notes, nil
+}
+
+// SetNotes replaces the note of an existing key, leaving value and format untouched, and
+// returns the key's entry after the change. A zero expectedVersion skips the version check.
+// Returns ErrNotFound if the key does not exist, *ConflictError on a version mismatch,
+// ErrSecretsNotConfigured if key is a secret path but secrets are not enabled.
+func (s *Store) SetNotes(ctx context.Context, key, notes string, expectedVersion time.Time) (Entry, error) {
+	if IsSecret(key) && !s.SecretsEnabled() {
+		return Entry{}, ErrSecretsNotConfigured
+	}
+	if !ValidNotes(notes) {
+		return Entry{}, ErrInvalidNotes
 	}
 
-	return nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// the value is decrypted before commit, so a key that cannot be decrypted keeps its note
+	// and version: the caller records the returned value in git
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return Entry{}, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after commit
+
+	now := time.Now().UTC()
+	query, args := `UPDATE kv SET notes = ?, updated_at = ? WHERE key = ?`, []any{notes, now, key}
+	if !expectedVersion.IsZero() {
+		query, args = query+` AND updated_at = ?`, append(args, expectedVersion)
+	}
+	var row struct {
+		Value     []byte    `db:"value"`
+		Format    string    `db:"format"`
+		UpdatedAt time.Time `db:"updated_at"`
+	}
+	err = tx.GetContext(ctx, &row, s.adoptQuery(query+` RETURNING value, format, updated_at`), args...)
+	if errors.Is(err, sql.ErrNoRows) {
+		if expectedVersion.IsZero() {
+			return Entry{}, ErrNotFound
+		}
+		// sqlite runs on one connection, so the transaction ends before the conflict read
+		_ = tx.Rollback()
+		return Entry{}, s.buildConflictError(ctx, key, expectedVersion)
+	}
+	if err != nil {
+		return Entry{}, fmt.Errorf("failed to set notes for key %q: %w", key, err)
+	}
+
+	value, err := s.decryptValue(key, row.Value)
+	if err != nil {
+		return Entry{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Entry{}, fmt.Errorf("failed to commit notes for key %q: %w", key, err)
+	}
+	log.Printf("[DEBUG] set notes for key %q: %d bytes", key, len(notes))
+	return Entry{Value: value, Format: row.Format, Notes: notes, UpdatedAt: row.UpdatedAt}, nil
 }
 
 // buildConflictError fetches current state and builds a ConflictError.
@@ -551,9 +663,10 @@ func (s *Store) buildConflictError(ctx context.Context, key string, attemptedVer
 	var result struct {
 		Value     []byte    `db:"value"`
 		Format    string    `db:"format"`
+		Notes     string    `db:"notes"`
 		UpdatedAt time.Time `db:"updated_at"`
 	}
-	query := s.adoptQuery("SELECT value, format, updated_at FROM kv WHERE key = ?")
+	query := s.adoptQuery("SELECT value, format, notes, updated_at FROM kv WHERE key = ?")
 	err := s.db.GetContext(ctx, &result, query, key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound // key was deleted
@@ -576,6 +689,7 @@ func (s *Store) buildConflictError(ctx context.Context, key string, attemptedVer
 		Info: ConflictInfo{
 			CurrentValue:     currentValue,
 			CurrentFormat:    result.Format,
+			CurrentNotes:     result.Notes,
 			CurrentVersion:   result.UpdatedAt,
 			AttemptedVersion: attemptedVersion,
 		},
@@ -618,8 +732,8 @@ func (s *Store) List(ctx context.Context, filter enum.SecretsFilter) ([]KeyInfo,
 		ValuePrefix []byte `db:"value_prefix"`
 	}
 	var keys []keyWithPrefix
-	query := s.adoptQuery(`SELECT key, length(value) as size, format, created_at, updated_at,
-		SUBSTR(value, 1, 5) as value_prefix FROM kv ORDER BY updated_at DESC`)
+	query := s.adoptQuery(`SELECT key, length(value) as size, format, notes <> '' as has_notes,
+		created_at, updated_at, SUBSTR(value, 1, 5) as value_prefix FROM kv ORDER BY updated_at DESC`)
 	if err := s.db.SelectContext(ctx, &keys, query); err != nil {
 		return nil, fmt.Errorf("failed to list keys: %w", err)
 	}

@@ -697,6 +697,11 @@ table {
     flex-shrink: 0;
 }
 
+.notes-icon {
+    color: var(--color-text-muted);
+    flex-shrink: 0;
+}
+
 .format-cell {
     white-space: nowrap;
 }
@@ -727,7 +732,8 @@ table {
     width: 1%;
 }
 
-.keys-table thead th.actions-cell {
+.keys-table th.actions-cell,
+.keys-table td.actions-cell {
     text-align: right;
 }
 
@@ -1124,6 +1130,15 @@ table {
     word-break: break-all;
 }
 
+.notes-display {
+    max-height: 160px;
+}
+
+.form-group textarea.notes-input {
+    min-height: 84px;
+    flex: none;
+}
+
 .value-content {
     flex: 1;
     min-height: 160px;
@@ -1273,6 +1288,16 @@ table {
 
 .history-table .format-badge {
     pointer-events: none;
+}
+
+/* takes only the width the other columns leave, so long notes never push out the restore button */
+.history-table .notes-cell {
+    width: 100%;
+    max-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--color-text-secondary);
 }
 
 .history-actions {

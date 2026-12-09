@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-pkgz/routegroup"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -564,7 +566,7 @@ func newTestHandlerWithGit(t *testing.T, gitSvc GitService) *Handler {
 	st := &mocks.KVStoreMock{
 		ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		GetWithFormatFunc:  func(_ context.Context, key string) ([]byte, string, error) { return []byte("value"), "text", nil },
-		SetFunc:            func(_ context.Context, key string, value []byte, format string) (bool, error) { return true, nil },
+		SetFunc:            func(_ context.Context, key string, _ store.Write) (bool, string, error) { return true, "", nil },
 		SecretsEnabledFunc: func() bool { return false },
 	}
 	auth := &mocks.AuthProviderMock{
@@ -624,4 +626,41 @@ func TestHandler_SortKeys_DirectionAndTieBreaker(t *testing.T) {
 		h.sortKeys(keys, enum.SortModeCreated, sortDirAsc)
 		assert.Equal(t, []string{"alpha", "Alpha", "beta", "gamma"}, []string{keys[0].Key, keys[1].Key, keys[2].Key, keys[3].Key})
 	})
+}
+
+func TestHandler_Register_KeysNamedNotes(t *testing.T) {
+	// pins notes routes shadowing the edit form of keys named "notes" or "notes/..."
+	st := &mocks.KVStoreMock{
+		ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
+		SecretsEnabledFunc: func() bool { return false },
+		SetWithVersionFunc: func(context.Context, string, store.Write, time.Time) (string, error) { return "", nil },
+		GetEntryFunc:       func(context.Context, string) (store.Entry, error) { return store.Entry{Value: []byte("v")}, nil },
+	}
+	auth := &mocks.AuthProviderMock{
+		EnabledFunc:             func() bool { return false },
+		GetSessionUserFunc:      func(context.Context, string) (string, bool) { return "", false },
+		FilterUserKeysFunc:      func(_ string, keys []string) []string { return keys },
+		CheckUserPermissionFunc: func(string, string, bool) bool { return true },
+		UserCanWriteFunc:        func(string) bool { return true },
+	}
+	h := newTestHandlerWithStoreAndAuth(t, st, auth)
+	mux := http.NewServeMux()
+	h.Register(routegroup.New(mux))
+
+	for _, key := range []string{"notes", "notes/foo"} {
+		req := httptest.NewRequest(http.MethodPut, "/web/keys/"+key, strings.NewReader("value=v&format=text"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code, key)
+	}
+	require.Len(t, st.SetWithVersionCalls(), 2)
+	assert.Equal(t, "notes", st.SetWithVersionCalls()[0].Key)
+	assert.Equal(t, "notes/foo", st.SetWithVersionCalls()[1].Key)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/web/notes/notes/foo", http.NoBody))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, st.GetEntryCalls(), 1)
+	assert.Equal(t, "notes/foo", st.GetEntryCalls()[0].Key)
 }

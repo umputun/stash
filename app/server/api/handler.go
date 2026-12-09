@@ -36,14 +36,16 @@ type Handler struct {
 type GitService interface {
 	Record(write func() (git.CommitRequest, error)) error
 	History(key string, limit int) ([]git.HistoryEntry, error)
-	GetRevision(key string, rev string) ([]byte, string, error)
+	GetRevision(key string, rev string) (git.KeyValue, error)
 }
 
 // KVStore defines the interface for key-value storage operations.
 type KVStore interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 	GetWithFormat(ctx context.Context, key string) ([]byte, string, error)
-	Set(ctx context.Context, key string, value []byte, format string) (created bool, err error)
+	GetInfo(ctx context.Context, key string) (store.KeyInfo, error)
+	Set(ctx context.Context, key string, w store.Write) (created bool, notes string, err error)
+	SetNotes(ctx context.Context, key, notes string, expectedVersion time.Time) (store.Entry, error)
 	Delete(ctx context.Context, key string) error
 	List(ctx context.Context, filter enum.SecretsFilter) ([]store.KeyInfo, error)
 	SecretsEnabled() bool
@@ -87,6 +89,13 @@ func (h *Handler) Register(r *routegroup.Bundle) {
 	r.HandleFunc("GET /{key...}", h.handleGet)             // get specific key
 	r.HandleFunc("PUT /{key...}", h.handleSet)             // set key
 	r.HandleFunc("DELETE /{key...}", h.handleDelete)
+}
+
+// RegisterNotes registers the notes routes on the given router, mounted apart from the kv routes
+// so they take no key names away from them.
+func (h *Handler) RegisterNotes(r *routegroup.Bundle) {
+	r.HandleFunc("GET /{key...}", h.handleGetNotes)
+	r.HandleFunc("PUT /{key...}", h.handleSetNotes)
 }
 
 // handleList returns all keys the caller has read access to.
@@ -234,15 +243,16 @@ func (h *Handler) handleSet(w http.ResponseWriter, r *http.Request) {
 	author := h.getAuthorFromRequest(r)
 	var created bool
 	err = h.write(func() (git.CommitRequest, error) {
+		var notes string
 		var setErr error
-		if created, setErr = h.Store.Set(r.Context(), key, value, format); setErr != nil {
+		if created, notes, setErr = h.Store.Set(r.Context(), key, store.Write{Value: value, Format: format}); setErr != nil {
 			return git.CommitRequest{}, fmt.Errorf("set %q: %w", key, setErr)
 		}
 		operation := "update"
 		if created {
 			operation = "create"
 		}
-		return git.CommitRequest{Key: key, Value: value, Operation: operation, Format: format, Author: author}, nil
+		return git.CommitRequest{Key: key, Value: value, Operation: operation, Format: format, Notes: notes, Author: author}, nil
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrSecretsNotConfigured) {
@@ -314,6 +324,88 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handleGetNotes returns the notes of a key as plain text.
+// GET /notes/{key...}
+func (h *Handler) handleGetNotes(w http.ResponseWriter, r *http.Request) {
+	key := store.NormalizeKey(r.PathValue("key"))
+	if key == "" {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, nil, "key is required")
+		return
+	}
+
+	info, err := h.Store.GetInfo(r.Context(), key)
+	if errors.Is(err, store.ErrSecretsNotConfigured) {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "secrets not configured")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusNotFound, err, "key not found")
+		return
+	}
+	if err != nil {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusInternalServerError, err, "failed to get notes")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.WriteString(w, info.Notes); err != nil {
+		log.Printf("[WARN] failed to write response: %v", err)
+	}
+}
+
+// handleSetNotes replaces the notes of an existing key with the request body; an empty body
+// clears them. It never creates a key.
+// PUT /notes/{key...}
+func (h *Handler) handleSetNotes(w http.ResponseWriter, r *http.Request) {
+	key := store.NormalizeKey(r.PathValue("key"))
+	if key == "" {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, nil, "key is required")
+		return
+	}
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "failed to read body")
+		return
+	}
+	notes := string(body)
+
+	author := h.getAuthorFromRequest(r)
+	err = h.write(func() (git.CommitRequest, error) {
+		entry, setErr := h.Store.SetNotes(r.Context(), key, notes, time.Time{})
+		if setErr != nil {
+			return git.CommitRequest{}, fmt.Errorf("set notes %q: %w", key, setErr)
+		}
+		return git.CommitRequest{Key: key, Value: entry.Value, Operation: "update", Format: entry.Format, Notes: notes,
+			Author: author}, nil
+	})
+	if errors.Is(err, store.ErrSecretsNotConfigured) {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "secrets not configured")
+		return
+	}
+	if errors.Is(err, store.ErrInvalidNotes) {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "invalid notes")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusNotFound, err, "key not found")
+		return
+	}
+	if err != nil {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusInternalServerError, err, "failed to set notes")
+		return
+	}
+
+	log.Printf("[INFO] notes %q (%d bytes) by %s", key, len(notes), h.getIdentityForLog(r))
+	if h.Events != nil {
+		h.Events.Publish(key, enum.AuditActionUpdate)
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 // historyResponse represents a single entry in the history response.
 type historyResponse struct {
 	Hash      string `json:"hash"`
@@ -321,6 +413,7 @@ type historyResponse struct {
 	Author    string `json:"author"`
 	Operation string `json:"operation"`
 	Format    string `json:"format"`
+	Notes     string `json:"notes"`
 	Value     string `json:"value"` // base64 encoded
 }
 
@@ -360,6 +453,7 @@ func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 			Author:    entry.Author,
 			Operation: entry.Operation,
 			Format:    entry.Format,
+			Notes:     entry.Notes,
 			Value:     base64.StdEncoding.EncodeToString(entry.Value),
 		}
 	}

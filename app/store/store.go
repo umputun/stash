@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/umputun/stash/app/enum"
 )
@@ -16,6 +17,16 @@ var ErrNotFound = errors.New("key not found")
 // ErrConflict is returned when optimistic locking fails due to concurrent modification.
 var ErrConflict = errors.New("version conflict")
 
+// ErrInvalidNotes is returned for notes that are not valid UTF-8 text or contain a NUL byte,
+// which PostgreSQL text columns reject.
+var ErrInvalidNotes = errors.New("notes must be utf-8 text without NUL bytes")
+
+// ValidNotes reports whether notes can be stored as text by both engines: PostgreSQL rejects
+// invalid UTF-8 and NUL bytes that SQLite would keep.
+func ValidNotes(notes string) bool {
+	return utf8.ValidString(notes) && !strings.ContainsRune(notes, 0)
+}
+
 // ErrInvalidZKPayload is returned when a ZK-prefixed value has invalid format.
 var ErrInvalidZKPayload = errors.New("invalid ZK payload: must be $ZK$ followed by valid base64 of encrypted data")
 
@@ -23,8 +34,24 @@ var ErrInvalidZKPayload = errors.New("invalid ZK payload: must be $ZK$ followed 
 type ConflictInfo struct {
 	CurrentValue     []byte
 	CurrentFormat    string
+	CurrentNotes     string
 	CurrentVersion   time.Time
 	AttemptedVersion time.Time
+}
+
+// Write holds what Set and SetWithVersion store for a key.
+type Write struct {
+	Value  []byte
+	Format string  // empty means "text"
+	Notes  *string // nil keeps the stored note, empty clears it
+}
+
+// Entry is a key's stored state, read from one row so the value matches its version.
+type Entry struct {
+	Value     []byte
+	Format    string
+	Notes     string
+	UpdatedAt time.Time
 }
 
 // ConflictError wraps ErrConflict with conflict details for UI display.
@@ -48,8 +75,10 @@ type Interface interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 	GetWithFormat(ctx context.Context, key string) ([]byte, string, error)
 	GetInfo(ctx context.Context, key string) (KeyInfo, error)
-	Set(ctx context.Context, key string, value []byte, format string) (created bool, err error)
-	SetWithVersion(ctx context.Context, key string, value []byte, format string, expectedVersion time.Time) error
+	GetEntry(ctx context.Context, key string) (Entry, error)
+	Set(ctx context.Context, key string, w Write) (created bool, notes string, err error)
+	SetWithVersion(ctx context.Context, key string, w Write, expectedVersion time.Time) (notes string, err error)
+	SetNotes(ctx context.Context, key, notes string, expectedVersion time.Time) (Entry, error)
 	Delete(ctx context.Context, key string) error
 	List(ctx context.Context, filter enum.SecretsFilter) ([]KeyInfo, error)
 	SecretsEnabled() bool
@@ -63,6 +92,8 @@ type KeyInfo struct {
 	Format      string    `json:"format" db:"format"`
 	Secret      bool      `json:"secret" db:"-"`
 	ZKEncrypted bool      `json:"zk_encrypted" db:"-"`
+	Notes       string    `json:"-" db:"notes"`     // filled by GetInfo only
+	HasNotes    bool      `json:"-" db:"has_notes"` // filled by GetInfo and List
 	CreatedAt   time.Time `json:"created_at" db:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at" db:"updated_at"`
 }

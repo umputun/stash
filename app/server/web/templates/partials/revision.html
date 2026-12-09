@@ -23,6 +23,12 @@
         <div class="value-display value-content highlighted-code">{{.HighlightedVal}}</div>
         {{end}}
     </div>
+    {{if .Notes}}
+    <div class="form-group">
+        <label>Notes at revision {{.RevHash}}</label>
+        <div class="value-display notes-display">{{.Notes}}</div>
+    </div>
+    {{end}}
 </div>
 <div class="modal-footer">
     <button type="button" class="btn btn-secondary modal-footer-left"

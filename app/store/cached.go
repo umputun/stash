@@ -83,25 +83,46 @@ func (c *Cached) GetWithFormat(ctx context.Context, key string) ([]byte, string,
 	return entry.value, entry.format, nil
 }
 
-// Set stores a value and invalidates the cache entry.
-// Returns (true, nil) if a new key was created, (false, nil) if an existing key was updated.
-func (c *Cached) Set(ctx context.Context, key string, value []byte, format string) (created bool, err error) {
-	created, err = c.store.Set(ctx, key, value, format)
+// Set stores a write and invalidates the cache entry, returning the note stored.
+func (c *Cached) Set(ctx context.Context, key string, w Write) (created bool, notes string, err error) {
+	created, notes, err = c.store.Set(ctx, key, w)
 	if err != nil {
-		return false, fmt.Errorf("store set: %w", err)
+		return false, "", fmt.Errorf("store set: %w", err)
 	}
 	c.cache.Invalidate(func(k string) bool { return k == key })
-	return created, nil
+	return created, notes, nil
 }
 
-// SetWithVersion stores a value with version check and invalidates the cache entry on success.
-func (c *Cached) SetWithVersion(ctx context.Context, key string, value []byte, format string, expectedVersion time.Time) error {
-	if err := c.store.SetWithVersion(ctx, key, value, format, expectedVersion); err != nil {
+// SetWithVersion stores a write with version check and invalidates the cache entry on success.
+func (c *Cached) SetWithVersion(ctx context.Context, key string, w Write, expectedVersion time.Time) (string, error) {
+	notes, err := c.store.SetWithVersion(ctx, key, w, expectedVersion)
+	if err != nil {
 		// don't wrap - let caller check error type directly (ErrConflict, ConflictError, etc.)
-		return err //nolint:wrapcheck // intentionally pass through for error type checks
+		return "", err //nolint:wrapcheck // intentionally pass through for error type checks
 	}
 	c.cache.Invalidate(func(k string) bool { return k == key })
-	return nil
+	return notes, nil
+}
+
+// GetEntry reads the key's entry from the underlying store (not cached), so the value
+// always matches the version returned with it.
+func (c *Cached) GetEntry(ctx context.Context, key string) (Entry, error) {
+	entry, err := c.store.GetEntry(ctx, key)
+	if err != nil {
+		return Entry{}, fmt.Errorf("store get entry: %w", err)
+	}
+	return entry, nil
+}
+
+// SetNotes replaces the key's note in the underlying store. The cache holds only value and
+// format, which a notes change leaves untouched.
+func (c *Cached) SetNotes(ctx context.Context, key, notes string, expectedVersion time.Time) (Entry, error) {
+	entry, err := c.store.SetNotes(ctx, key, notes, expectedVersion)
+	if err != nil {
+		// don't wrap - let caller check error type directly (ErrConflict, ConflictError, etc.)
+		return Entry{}, err //nolint:wrapcheck // intentionally pass through for error type checks
+	}
+	return entry, nil
 }
 
 // Delete removes a key and invalidates the cache entry.

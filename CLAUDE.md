@@ -138,6 +138,8 @@ GET    /kv/{key...}              # get value (returns raw body, 200/404)
 PUT    /kv/{key...}              # set value (body is value, returns 200)
 DELETE /kv/{key...}              # delete key (returns 204/404)
 GET    /kv/subscribe/{key...}    # SSE subscription (exact key or prefix with /* or /)
+GET    /notes/{key...}           # get key notes as text/plain (200/404)
+PUT    /notes/{key...}           # replace notes of an existing key (body is notes, empty clears, 404 if missing)
 GET    /ping                     # health check (returns "pong")
 ```
 
@@ -170,7 +172,7 @@ for ev := range sub.Events() {
 POST   /audit/query              # query audit log (requires admin, JSON body with filters)
 ```
 
-Audit logging is enabled with `--audit.enabled`. Tracks read, create, update, delete actions on /kv/* routes.
+Audit logging is enabled with `--audit.enabled`. Tracks read, create, update, delete actions on /kv/* and /notes/* routes.
 Query filters: key (prefix with `*`), actor, actor_type, action, result, from, to, limit.
 
 ## Web UI Routes
@@ -187,6 +189,8 @@ POST   /web/keys                      # create new key
 PUT    /web/keys/{key...}             # update key value
 DELETE /web/keys/{key...}             # delete key
 POST   /web/keys/restore/{key...}     # restore key to revision (requires git)
+GET    /web/notes/{key...}            # HTMX partial: notes-only form (used for ZK keys)
+PUT    /web/notes/{key...}            # update notes only, version-checked like key updates
 POST   /web/theme                     # toggle theme (light/dark)
 POST   /web/view-mode                 # toggle view mode (grid/cards)
 POST   /web/sort                      # set sort preference (explicit sort/dir or cycle fallback)
@@ -236,7 +240,8 @@ POST   /logout                   # clear session, redirect to login
 - Git versioning: optional, logs WARN on failures (DB is source of truth)
 - Git storage: path-based with `.val` suffix (app/config → .history/app/config.val)
 - Git writes: handlers call `GitService.Record(fn)`; fn does the DB write and returns the commit request, so DB and git record writes in the same order
-- Git history: commits are matched by the `key:` line in the message (format-only changes are empty commits); `storedKey` maps a key to the identity of its cleaned file path
+- Git history: commits are matched by the `key:` line in the message (format-only and notes-only changes leave the tree unchanged, except for server-encrypted secrets, whose value is encrypted again with a fresh nonce on each commit); `storedKey` maps a key to the identity of its cleaned file path
+- Notes: `kv.notes` column, plaintext even for secrets/ZK keys; in git they trail the commit message after `notesMarker`, and `parseCommit` reads key/operation/format only above it. `store.Write.Notes` nil keeps stored notes, so API `PUT /kv` never touches them; a revision's metadata comes from the key's own commit (`keyMeta`)
 - Git keys: `validateKey` prechecks go-git's path rules (control chars, `..`, and empty/`.`/`.git` directory parts rejected; HFS/NTFS look-alikes are left to go-git); such keys stay DB-only
 - Git `--git.url`: clone when missing, reset to local branch head on open, `Store.FastForward` (3s fetch; behind fast-forwards, ahead kept, diverged replays the unpushed commits on the remote tip with their original message and author and rolls back on failure, never forced) before startup `Store.Sync` from the uncached DB and in `Service.Record` after the DB write, background push via `Service.Run` (10s per attempt, a rejected push fast-forwards and pushes again, 3 pushes per round; `serve` stops the worker after the HTTP drain, then its final pending push runs); several instances may write to one DB and branch at once
 - E2E: `waitVisible` also waits for HTMX settle; a click on a just-swapped element before settle sends no request

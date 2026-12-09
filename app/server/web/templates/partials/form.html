@@ -24,6 +24,12 @@
                 <summary>Show current server value</summary>
                 <pre class="conflict-value">{{.ServerValue}}</pre>
             </details>
+            {{if .ServerNotes}}
+            <details>
+                <summary>Show current server notes</summary>
+                <pre class="conflict-value">{{.ServerNotes}}</pre>
+            </details>
+            {{end}}
             <div class="conflict-actions">
                 <button type="button" class="btn btn-secondary" hx-get="{{.BaseURL}}/web/keys/edit/{{.Key | urlEncode}}" hx-target="#modal-content" hx-swap="innerHTML">Reload</button>
                 <button type="submit" name="force_overwrite" value="true" class="btn btn-danger-filled">Overwrite</button>
@@ -52,11 +58,16 @@
                 <input type="hidden" name="is_binary" value="true">
                 {{end}}
             </div>
+            {{/* html drops the first newline after the start tag, so this one keeps a value's own leading newline */}}
             <textarea id="value" name="value" placeholder="Enter value..."
                       {{if not .IsNew}}autofocus{{end}}
                       oninput="var e=document.getElementById('form-error');if(e)e.remove();var s=document.getElementById('save-btn');if(s)s.style.display='';var f=document.getElementById('force-btn');if(f)f.style.display='none'"
-                      required>{{.Value}}</textarea>
+                      required>
+{{.Value}}</textarea>
         </div>
+        {{if .NotesField}}
+        {{template "notes-field" .}}
+        {{end}}
     </div>
     {{if not .Conflict}}
     <div class="modal-footer">

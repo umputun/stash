@@ -25,7 +25,7 @@ import (
 //			FastForwardFunc: func(ctx context.Context) error {
 //				panic("mock out the FastForward method")
 //			},
-//			GetRevisionFunc: func(key string, rev string) ([]byte, string, error) {
+//			GetRevisionFunc: func(key string, rev string) (git.KeyValue, error) {
 //				panic("mock out the GetRevision method")
 //			},
 //			HistoryFunc: func(key string, limit int) ([]git.HistoryEntry, error) {
@@ -57,7 +57,7 @@ type StorerMock struct {
 	FastForwardFunc func(ctx context.Context) error
 
 	// GetRevisionFunc mocks the GetRevision method.
-	GetRevisionFunc func(key string, rev string) ([]byte, string, error)
+	GetRevisionFunc func(key string, rev string) (git.KeyValue, error)
 
 	// HistoryFunc mocks the History method.
 	HistoryFunc func(key string, limit int) ([]git.HistoryEntry, error)
@@ -227,7 +227,7 @@ func (mock *StorerMock) FastForwardCalls() []struct {
 }
 
 // GetRevision calls GetRevisionFunc.
-func (mock *StorerMock) GetRevision(key string, rev string) ([]byte, string, error) {
+func (mock *StorerMock) GetRevision(key string, rev string) (git.KeyValue, error) {
 	if mock.GetRevisionFunc == nil {
 		panic("StorerMock.GetRevisionFunc: method is nil but Storer.GetRevision was just called")
 	}

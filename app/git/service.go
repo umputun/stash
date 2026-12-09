@@ -23,7 +23,7 @@ type Storer interface {
 	PushContext(ctx context.Context) error
 	FastForward(ctx context.Context) error
 	History(key string, limit int) ([]HistoryEntry, error)
-	GetRevision(key string, rev string) ([]byte, string, error)
+	GetRevision(key string, rev string) (KeyValue, error)
 }
 
 // pushTimeout bounds one background push; the store lock is held for the push, so writes can
@@ -214,11 +214,11 @@ func (s *Service) History(key string, limit int) ([]HistoryEntry, error) {
 	return entries, nil
 }
 
-// GetRevision returns value and format at specific revision.
-func (s *Service) GetRevision(key, rev string) ([]byte, string, error) {
-	value, format, err := s.store.GetRevision(key, rev)
+// GetRevision returns the key's value, format and notes at a specific revision.
+func (s *Service) GetRevision(key, rev string) (KeyValue, error) {
+	kv, err := s.store.GetRevision(key, rev)
 	if err != nil {
-		return nil, "", fmt.Errorf("get revision: %w", err)
+		return KeyValue{}, fmt.Errorf("get revision: %w", err)
 	}
-	return value, format, nil
+	return kv, nil
 }
