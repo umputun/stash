@@ -136,6 +136,28 @@ func TestZK_EditButtonHidden(t *testing.T) {
 	assert.True(t, regularEditVisible, "regular key should have edit button visible")
 }
 
+// the zk row lacks an edit button, and a left-aligned action cell pulled its delete button off the column edge
+func TestZK_DeleteButtonAlignsWithOtherRows(t *testing.T) {
+	keyName := "e2e-zk/align-test"
+	createZKKeyViaAPI(t, keyName, createValidZKValue(t, "align-test-value"))
+	defer deleteKeyViaAPI(t, keyName)
+	regularKeyName := "e2e-zk/align-regular"
+	createKeyViaAPI(t, regularKeyName, "regular value")
+	defer deleteKeyViaAPI(t, regularKeyName)
+
+	page := newPage(t)
+	login(t, page, "admin", "testpass")
+
+	rightEdge := func(key string) float64 {
+		btn := page.Locator(fmt.Sprintf(`tr:has-text(%q) .btn-danger`, key))
+		waitVisible(t, btn)
+		box, err := btn.BoundingBox()
+		require.NoError(t, err)
+		return box.X + box.Width
+	}
+	assert.InDelta(t, rightEdge(regularKeyName), rightEdge(keyName), 1)
+}
+
 func TestZK_ViewModalShowsBadge(t *testing.T) {
 	// create ZK-encrypted key via API with unique timestamp-based name
 	keyName := fmt.Sprintf("e2e-zk/badge-test-%d", time.Now().UnixNano())

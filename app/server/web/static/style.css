@@ -732,7 +732,8 @@ table {
     width: 1%;
 }
 
-.keys-table thead th.actions-cell {
+.keys-table th.actions-cell,
+.keys-table td.actions-cell {
     text-align: right;
 }
 
