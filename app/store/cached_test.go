@@ -21,7 +21,7 @@ func TestCached_GetWithFormat(t *testing.T) {
 		require.NoError(t, err)
 
 		// set a value
-		_, err = cached.Set(t.Context(), "key1", []byte("value1"), "json")
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("value1"), Format: "json"})
 		require.NoError(t, err)
 
 		// first read - loads from DB
@@ -57,13 +57,13 @@ func TestCached_GetWithFormat(t *testing.T) {
 		require.NoError(t, err)
 
 		// set and read to populate cache
-		_, err = cached.Set(t.Context(), "key1", []byte("value1"), "text")
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("value1"), Format: "text"})
 		require.NoError(t, err)
 		_, _, err = cached.GetWithFormat(t.Context(), "key1")
 		require.NoError(t, err)
 
 		// update the value
-		_, err = cached.Set(t.Context(), "key1", []byte("updated"), "yaml")
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("updated"), Format: "yaml"})
 		require.NoError(t, err)
 
 		// read again - should get updated value from DB (cache miss)
@@ -87,7 +87,7 @@ func TestCached_GetWithFormat(t *testing.T) {
 		require.NoError(t, err)
 
 		// set and read to populate cache
-		_, err = cached.Set(t.Context(), "key1", []byte("value1"), "text")
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("value1"), Format: "text"})
 		require.NoError(t, err)
 		_, _, err = cached.GetWithFormat(t.Context(), "key1")
 		require.NoError(t, err)
@@ -124,7 +124,7 @@ func TestCached_Get(t *testing.T) {
 		cached, err := NewCached(underlying, 100)
 		require.NoError(t, err)
 
-		_, err = cached.Set(t.Context(), "key1", []byte("value1"), "text")
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("value1"), Format: "text"})
 		require.NoError(t, err)
 
 		// first read
@@ -152,14 +152,56 @@ func TestCached_List(t *testing.T) {
 		cached, err := NewCached(underlying, 100)
 		require.NoError(t, err)
 
-		_, err = cached.Set(t.Context(), "key1", []byte("value1"), "text")
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("value1"), Format: "text"})
 		require.NoError(t, err)
-		_, err = cached.Set(t.Context(), "key2", []byte("value2"), "json")
+		_, _, err = cached.Set(t.Context(), "key2", Write{Value: []byte("value2"), Format: "json"})
 		require.NoError(t, err)
 
 		keys, err := cached.List(t.Context(), enum.SecretsFilterAll)
 		require.NoError(t, err)
 		assert.Len(t, keys, 2)
+	})
+}
+
+func TestCached_Notes(t *testing.T) {
+	underlying, err := New(t.TempDir() + "/test.db")
+	require.NoError(t, err)
+	defer underlying.Close()
+	cached, err := NewCached(underlying, 100)
+	require.NoError(t, err)
+
+	_, notes, err := cached.Set(t.Context(), "key1", Write{Value: []byte("v1"), Notes: new("first")})
+	require.NoError(t, err)
+	assert.Equal(t, "first", notes)
+	_, err = cached.Get(t.Context(), "key1")
+	require.NoError(t, err)
+
+	t.Run("set notes keeps the cached value", func(t *testing.T) {
+		entry, err := cached.SetNotes(t.Context(), "key1", "second", time.Time{})
+		require.NoError(t, err)
+		assert.Equal(t, []byte("v1"), entry.Value)
+
+		val, err := cached.Get(t.Context(), "key1")
+		require.NoError(t, err)
+		assert.Equal(t, []byte("v1"), val)
+	})
+
+	t.Run("get entry reads the store", func(t *testing.T) {
+		entry, err := cached.GetEntry(t.Context(), "key1")
+		require.NoError(t, err)
+		assert.Equal(t, "second", entry.Notes)
+		assert.Equal(t, []byte("v1"), entry.Value)
+	})
+
+	t.Run("set notes conflict is not wrapped", func(t *testing.T) {
+		_, err := cached.SetNotes(t.Context(), "key1", "x", time.Unix(1, 0))
+		var conflictErr *ConflictError
+		require.ErrorAs(t, err, &conflictErr)
+	})
+
+	t.Run("get entry of missing key", func(t *testing.T) {
+		_, err := cached.GetEntry(t.Context(), "missing")
+		require.ErrorIs(t, err, ErrNotFound)
 	})
 }
 
@@ -191,7 +233,7 @@ func TestCached_SetWithVersion(t *testing.T) {
 		require.NoError(t, err)
 
 		// set initial value and populate cache
-		_, err = cached.Set(t.Context(), "key1", []byte("value1"), "text")
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("value1"), Format: "text"})
 		require.NoError(t, err)
 		_, _, err = cached.GetWithFormat(t.Context(), "key1")
 		require.NoError(t, err)
@@ -201,7 +243,7 @@ func TestCached_SetWithVersion(t *testing.T) {
 		require.NoError(t, err)
 
 		// update with matching version
-		err = cached.SetWithVersion(t.Context(), "key1", []byte("updated"), "json", info.UpdatedAt)
+		_, err = cached.SetWithVersion(t.Context(), "key1", Write{Value: []byte("updated"), Format: "json"}, info.UpdatedAt)
 		require.NoError(t, err)
 
 		// should get updated value (cache was invalidated)
@@ -224,7 +266,7 @@ func TestCached_SetWithVersion(t *testing.T) {
 		cached, err := NewCached(underlying, 100)
 		require.NoError(t, err)
 
-		_, err = cached.Set(t.Context(), "key1", []byte("value1"), "text")
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("value1"), Format: "text"})
 		require.NoError(t, err)
 
 		// get initial version
@@ -233,11 +275,11 @@ func TestCached_SetWithVersion(t *testing.T) {
 
 		// simulate concurrent update
 		time.Sleep(1100 * time.Millisecond)
-		_, err = cached.Set(t.Context(), "key1", []byte("concurrent"), "yaml")
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("concurrent"), Format: "yaml"})
 		require.NoError(t, err)
 
 		// try to update with old version
-		err = cached.SetWithVersion(t.Context(), "key1", []byte("my-update"), "json", info1.UpdatedAt)
+		_, err = cached.SetWithVersion(t.Context(), "key1", Write{Value: []byte("my-update"), Format: "json"}, info1.UpdatedAt)
 		require.ErrorIs(t, err, ErrConflict)
 
 		// verify ConflictError has details
@@ -257,7 +299,7 @@ func TestCached_SetWithVersion(t *testing.T) {
 		require.NoError(t, err)
 
 		// create new key with zero time
-		err = cached.SetWithVersion(t.Context(), "key1", []byte("value1"), "text", time.Time{})
+		_, err = cached.SetWithVersion(t.Context(), "key1", Write{Value: []byte("value1"), Format: "text"}, time.Time{})
 		require.NoError(t, err)
 
 		val, err := cached.Get(t.Context(), "key1")

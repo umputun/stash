@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -79,7 +80,7 @@ func TestStore_SetGet(t *testing.T) {
 			store := newTestStore(t, engine)
 
 			t.Run("set and get value", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "key1", []byte("value1"), "text")
+				_, _, err := store.Set(t.Context(), "key1", Write{Value: []byte("value1"), Format: "text"})
 				require.NoError(t, err)
 
 				value, err := store.Get(t.Context(), "key1")
@@ -88,10 +89,10 @@ func TestStore_SetGet(t *testing.T) {
 			})
 
 			t.Run("update existing key", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "key2", []byte("original"), "text")
+				_, _, err := store.Set(t.Context(), "key2", Write{Value: []byte("original"), Format: "text"})
 				require.NoError(t, err)
 
-				_, err = store.Set(t.Context(), "key2", []byte("updated"), "text")
+				_, _, err = store.Set(t.Context(), "key2", Write{Value: []byte("updated"), Format: "text"})
 				require.NoError(t, err)
 
 				value, err := store.Get(t.Context(), "key2")
@@ -106,7 +107,7 @@ func TestStore_SetGet(t *testing.T) {
 
 			t.Run("handles binary data", func(t *testing.T) {
 				binary := []byte{0x00, 0x01, 0xFF, 0xFE}
-				_, err := store.Set(t.Context(), "binary", binary, "text")
+				_, _, err := store.Set(t.Context(), "binary", Write{Value: binary, Format: "text"})
 				require.NoError(t, err)
 
 				value, err := store.Get(t.Context(), "binary")
@@ -115,7 +116,7 @@ func TestStore_SetGet(t *testing.T) {
 			})
 
 			t.Run("handles empty value", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "empty", []byte{}, "text")
+				_, _, err := store.Set(t.Context(), "empty", Write{Value: []byte{}, Format: "text"})
 				require.NoError(t, err)
 
 				value, err := store.Get(t.Context(), "empty")
@@ -132,7 +133,7 @@ func TestStore_UpdatedAt(t *testing.T) {
 			store := newTestStore(t, engine)
 
 			// set initial value
-			_, err := store.Set(t.Context(), "timekey", []byte("v1"), "text")
+			_, _, err := store.Set(t.Context(), "timekey", Write{Value: []byte("v1"), Format: "text"})
 			require.NoError(t, err)
 
 			// get created_at
@@ -145,7 +146,7 @@ func TestStore_UpdatedAt(t *testing.T) {
 
 			// update value (wait to ensure different timestamp - RFC3339 has second precision)
 			time.Sleep(1100 * time.Millisecond)
-			_, err = store.Set(t.Context(), "timekey", []byte("v2"), "text")
+			_, _, err = store.Set(t.Context(), "timekey", Write{Value: []byte("v2"), Format: "text"})
 			require.NoError(t, err)
 
 			// verify updated_at changed but created_at didn't
@@ -167,7 +168,7 @@ func TestStore_Delete(t *testing.T) {
 			store := newTestStore(t, engine)
 
 			t.Run("delete existing key", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "todelete", []byte("value"), "text")
+				_, _, err := store.Set(t.Context(), "todelete", Write{Value: []byte("value"), Format: "text"})
 				require.NoError(t, err)
 
 				err = store.Delete(t.Context(), "todelete")
@@ -191,9 +192,9 @@ func TestStore_List(t *testing.T) {
 			store := newTestStore(t, engine)
 
 			t.Run("returns keys with correct metadata", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "list/key1", []byte("short"), "text")
+				_, _, err := store.Set(t.Context(), "list/key1", Write{Value: []byte("short"), Format: "text"})
 				require.NoError(t, err)
-				_, err = store.Set(t.Context(), "list/key2", []byte("longer value here"), "json")
+				_, _, err = store.Set(t.Context(), "list/key2", Write{Value: []byte("longer value here"), Format: "json"})
 				require.NoError(t, err)
 
 				keys, err := store.List(t.Context(), enum.SecretsFilterAll)
@@ -225,10 +226,10 @@ func TestStore_List(t *testing.T) {
 				prefix := "list-order/" + engine + "/"
 
 				// create keys with delay to ensure different timestamps
-				_, err := store.Set(t.Context(), prefix+"first", []byte("1"), "text")
+				_, _, err := store.Set(t.Context(), prefix+"first", Write{Value: []byte("1"), Format: "text"})
 				require.NoError(t, err)
 				time.Sleep(1100 * time.Millisecond) // RFC3339 has second precision
-				_, err = store.Set(t.Context(), prefix+"second", []byte("2"), "yaml")
+				_, _, err = store.Set(t.Context(), prefix+"second", Write{Value: []byte("2"), Format: "yaml"})
 				require.NoError(t, err)
 
 				keys, err := store.List(t.Context(), enum.SecretsFilterAll)
@@ -260,7 +261,7 @@ func TestStore_GetInfo(t *testing.T) {
 			st := newTestStore(t, engine)
 
 			// create a key
-			_, err := st.Set(t.Context(), "info/testkey", []byte("testvalue"), "json")
+			_, _, err := st.Set(t.Context(), "info/testkey", Write{Value: []byte("testvalue"), Format: "json"})
 			require.NoError(t, err)
 
 			t.Run("returns key info for existing key", func(t *testing.T) {
@@ -284,7 +285,7 @@ func TestStore_GetInfo(t *testing.T) {
 				require.NoError(t, err)
 
 				time.Sleep(1100 * time.Millisecond) // ensure timestamp changes
-				_, err = st.Set(t.Context(), "info/testkey", []byte("updated"), "text")
+				_, _, err = st.Set(t.Context(), "info/testkey", Write{Value: []byte("updated"), Format: "text"})
 				require.NoError(t, err)
 
 				info2, err := st.GetInfo(t.Context(), "info/testkey")
@@ -309,9 +310,9 @@ func TestStore_ZKEncrypted(t *testing.T) {
 			st := newTestStore(t, engine)
 
 			// create a regular key and a ZK-encrypted key
-			_, err := st.Set(t.Context(), "zk/regular", []byte("plain value"), "text")
+			_, _, err := st.Set(t.Context(), "zk/regular", Write{Value: []byte("plain value"), Format: "text"})
 			require.NoError(t, err)
-			_, err = st.Set(t.Context(), "zk/encrypted", zkValue, "text")
+			_, _, err = st.Set(t.Context(), "zk/encrypted", Write{Value: zkValue, Format: "text"})
 			require.NoError(t, err)
 
 			t.Run("GetInfo returns ZKEncrypted=true for $ZK$ values", func(t *testing.T) {
@@ -401,7 +402,7 @@ func TestStore_Format(t *testing.T) {
 			store := newTestStore(t, engine)
 
 			t.Run("set with format and get with format", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "fmt/jsonkey", []byte(`{"key": "value"}`), "json")
+				_, _, err := store.Set(t.Context(), "fmt/jsonkey", Write{Value: []byte(`{"key": "value"}`), Format: "json"})
 				require.NoError(t, err)
 
 				value, format, err := store.GetWithFormat(t.Context(), "fmt/jsonkey")
@@ -411,7 +412,7 @@ func TestStore_Format(t *testing.T) {
 			})
 
 			t.Run("empty format defaults to text", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "fmt/defaultkey", []byte("some value"), "")
+				_, _, err := store.Set(t.Context(), "fmt/defaultkey", Write{Value: []byte("some value"), Format: ""})
 				require.NoError(t, err)
 
 				value, format, err := store.GetWithFormat(t.Context(), "fmt/defaultkey")
@@ -421,14 +422,14 @@ func TestStore_Format(t *testing.T) {
 			})
 
 			t.Run("format updates when key is updated", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "fmt/updatekey", []byte("original"), "text")
+				_, _, err := store.Set(t.Context(), "fmt/updatekey", Write{Value: []byte("original"), Format: "text"})
 				require.NoError(t, err)
 
 				_, format, err := store.GetWithFormat(t.Context(), "fmt/updatekey")
 				require.NoError(t, err)
 				assert.Equal(t, "text", format)
 
-				_, err = store.Set(t.Context(), "fmt/updatekey", []byte(`{"new": "value"}`), "json")
+				_, _, err = store.Set(t.Context(), "fmt/updatekey", Write{Value: []byte(`{"new": "value"}`), Format: "json"})
 				require.NoError(t, err)
 
 				value, format, err := store.GetWithFormat(t.Context(), "fmt/updatekey")
@@ -446,7 +447,7 @@ func TestStore_Format(t *testing.T) {
 				formats := []string{"text", "json", "yaml", "xml", "toml", "ini", "shell"}
 				for _, fmt := range formats {
 					key := "fmt/various_" + engine + "_" + fmt
-					_, err := store.Set(t.Context(), key, []byte("content"), fmt)
+					_, _, err := store.Set(t.Context(), key, Write{Value: []byte("content"), Format: fmt})
 					require.NoError(t, err)
 
 					_, gotFmt, err := store.GetWithFormat(t.Context(), key)
@@ -456,6 +457,219 @@ func TestStore_Format(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStore_Notes(t *testing.T) {
+	for _, engine := range testEngines {
+		t.Run(engine, func(t *testing.T) {
+			store := newTestStore(t, engine)
+			ctx := t.Context()
+			prefix := "notes/" + engine + "/"
+
+			t.Run("create with notes stores them", func(t *testing.T) {
+				created, notes, err := store.Set(ctx, prefix+"a", Write{Value: []byte("v1"), Notes: new("line1\nline2")})
+				require.NoError(t, err)
+				assert.True(t, created)
+				assert.Equal(t, "line1\nline2", notes)
+
+				entry, err := store.GetEntry(ctx, prefix+"a")
+				require.NoError(t, err)
+				assert.Equal(t, Entry{Value: []byte("v1"), Format: "text", Notes: "line1\nline2", UpdatedAt: entry.UpdatedAt}, entry)
+				assert.False(t, entry.UpdatedAt.IsZero())
+			})
+
+			t.Run("create without notes stores empty", func(t *testing.T) {
+				_, notes, err := store.Set(ctx, prefix+"b", Write{Value: []byte("v1")})
+				require.NoError(t, err)
+				assert.Empty(t, notes)
+			})
+
+			t.Run("update with nil notes keeps them", func(t *testing.T) {
+				_, notes, err := store.Set(ctx, prefix+"a", Write{Value: []byte("v2"), Format: "json"})
+				require.NoError(t, err)
+				assert.Equal(t, "line1\nline2", notes)
+
+				info, err := store.GetInfo(ctx, prefix+"a")
+				require.NoError(t, err)
+				assert.Equal(t, "line1\nline2", info.Notes)
+				assert.True(t, info.HasNotes)
+			})
+
+			t.Run("update with empty notes clears them", func(t *testing.T) {
+				_, notes, err := store.Set(ctx, prefix+"c", Write{Value: []byte("v1"), Notes: new("note")})
+				require.NoError(t, err)
+				assert.Equal(t, "note", notes)
+				_, notes, err = store.Set(ctx, prefix+"c", Write{Value: []byte("v1"), Notes: new("")})
+				require.NoError(t, err)
+				assert.Empty(t, notes)
+
+				info, err := store.GetInfo(ctx, prefix+"c")
+				require.NoError(t, err)
+				assert.Empty(t, info.Notes)
+				assert.False(t, info.HasNotes)
+			})
+
+			t.Run("list reports has notes without the text", func(t *testing.T) {
+				keys, err := store.List(ctx, enum.SecretsFilterAll)
+				require.NoError(t, err)
+				got := map[string]bool{}
+				for _, k := range keys {
+					assert.Empty(t, k.Notes)
+					got[k.Key] = k.HasNotes
+				}
+				assert.True(t, got[prefix+"a"])
+				assert.False(t, got[prefix+"b"])
+				assert.False(t, got[prefix+"c"])
+			})
+
+			t.Run("set with version keeps or replaces notes", func(t *testing.T) {
+				entry, err := store.GetEntry(ctx, prefix+"a")
+				require.NoError(t, err)
+				notes, err := store.SetWithVersion(ctx, prefix+"a", Write{Value: []byte("v3")}, entry.UpdatedAt)
+				require.NoError(t, err)
+				assert.Equal(t, "line1\nline2", notes)
+
+				entry, err = store.GetEntry(ctx, prefix+"a")
+				require.NoError(t, err)
+				notes, err = store.SetWithVersion(ctx, prefix+"a", Write{Value: []byte("v4"), Notes: new("new")}, entry.UpdatedAt)
+				require.NoError(t, err)
+				assert.Equal(t, "new", notes)
+			})
+
+			t.Run("set with version conflict reports current notes", func(t *testing.T) {
+				_, err := store.SetWithVersion(ctx, prefix+"a", Write{Value: []byte("v5"), Notes: new("x")}, time.Unix(1, 0))
+				var conflictErr *ConflictError
+				require.ErrorAs(t, err, &conflictErr)
+				assert.Equal(t, "new", conflictErr.Info.CurrentNotes)
+				assert.Equal(t, []byte("v4"), conflictErr.Info.CurrentValue)
+			})
+
+			t.Run("get entry of missing key", func(t *testing.T) {
+				_, err := store.GetEntry(ctx, prefix+"missing")
+				assert.ErrorIs(t, err, ErrNotFound)
+			})
+		})
+	}
+}
+
+func TestStore_SetNotes(t *testing.T) {
+	for _, engine := range testEngines {
+		t.Run(engine, func(t *testing.T) {
+			store := newTestStoreWithEncryptor(t, engine)
+			ctx := t.Context()
+			prefix := "setnotes/" + engine + "/"
+
+			t.Run("replaces notes and keeps value and format", func(t *testing.T) {
+				_, _, err := store.Set(ctx, prefix+"k", Write{Value: []byte(`{"a":1}`), Format: "json"})
+				require.NoError(t, err)
+				before, err := store.GetEntry(ctx, prefix+"k")
+				require.NoError(t, err)
+
+				entry, err := store.SetNotes(ctx, prefix+"k", "hello", time.Time{})
+				require.NoError(t, err)
+				assert.Equal(t, []byte(`{"a":1}`), entry.Value)
+				assert.Equal(t, "json", entry.Format)
+				assert.Equal(t, "hello", entry.Notes)
+
+				after, err := store.GetEntry(ctx, prefix+"k")
+				require.NoError(t, err)
+				assert.Equal(t, "hello", after.Notes)
+				assert.Equal(t, before.Value, after.Value)
+				assert.True(t, entry.UpdatedAt.Equal(after.UpdatedAt), "returned version is the stored one")
+				assert.True(t, after.UpdatedAt.After(before.UpdatedAt), "notes change bumps the version")
+			})
+
+			t.Run("rejects notes postgres text cannot hold", func(t *testing.T) {
+				for _, notes := range []string{"a\x00b", "bad \xff utf-8"} {
+					_, err := store.SetNotes(ctx, prefix+"k", notes, time.Time{})
+					require.ErrorIs(t, err, ErrInvalidNotes)
+					_, _, err = store.Set(ctx, prefix+"k", Write{Value: []byte("v"), Notes: &notes})
+					require.ErrorIs(t, err, ErrInvalidNotes)
+					_, err = store.SetWithVersion(ctx, prefix+"k", Write{Value: []byte("v"), Notes: &notes}, time.Now())
+					require.ErrorIs(t, err, ErrInvalidNotes)
+				}
+				entry, err := store.GetEntry(ctx, prefix+"k")
+				require.NoError(t, err)
+				assert.Equal(t, "hello", entry.Notes)
+			})
+
+			t.Run("version match and mismatch", func(t *testing.T) {
+				current, err := store.GetEntry(ctx, prefix+"k")
+				require.NoError(t, err)
+				_, err = store.SetNotes(ctx, prefix+"k", "second", current.UpdatedAt)
+				require.NoError(t, err)
+
+				_, err = store.SetNotes(ctx, prefix+"k", "stale", current.UpdatedAt)
+				var conflictErr *ConflictError
+				require.ErrorAs(t, err, &conflictErr)
+				assert.Equal(t, "second", conflictErr.Info.CurrentNotes)
+
+				after, err := store.GetEntry(ctx, prefix+"k")
+				require.NoError(t, err)
+				assert.Equal(t, "second", after.Notes)
+			})
+
+			t.Run("missing key", func(t *testing.T) {
+				_, err := store.SetNotes(ctx, prefix+"missing", "x", time.Time{})
+				require.ErrorIs(t, err, ErrNotFound)
+				_, err = store.SetNotes(ctx, prefix+"missing", "x", time.Now())
+				require.ErrorIs(t, err, ErrNotFound)
+			})
+
+			t.Run("secret value is returned decrypted", func(t *testing.T) {
+				_, _, err := store.Set(ctx, prefix+"secrets/pw", Write{Value: []byte("s3cret")})
+				require.NoError(t, err)
+				entry, err := store.SetNotes(ctx, prefix+"secrets/pw", "rotated monthly", time.Time{})
+				require.NoError(t, err)
+				assert.Equal(t, []byte("s3cret"), entry.Value)
+			})
+
+			t.Run("zk value passes through", func(t *testing.T) {
+				zk := []byte("$ZK$" + base64.StdEncoding.EncodeToString(make([]byte, 60)))
+				_, _, err := store.Set(ctx, prefix+"secrets/zk", Write{Value: zk})
+				require.NoError(t, err)
+				entry, err := store.SetNotes(ctx, prefix+"secrets/zk", "client key in vault", time.Time{})
+				require.NoError(t, err)
+				assert.Equal(t, zk, entry.Value)
+			})
+		})
+	}
+
+	t.Run("secret without encryptor", func(t *testing.T) {
+		store := newTestStore(t, "sqlite")
+		_, err := store.SetNotes(t.Context(), "secrets/x", "n", time.Time{})
+		assert.ErrorIs(t, err, ErrSecretsNotConfigured)
+	})
+
+	t.Run("undecryptable value keeps note and version", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "notes.db")
+		enc1, err := NewCrypto([]byte("first-secret-key-1234"))
+		require.NoError(t, err)
+		store1, err := New(dbPath, WithEncryptor(enc1))
+		require.NoError(t, err)
+		_, _, err = store1.Set(t.Context(), "secrets/pw", Write{Value: []byte("v"), Notes: new("old")})
+		require.NoError(t, err)
+		require.NoError(t, store1.Close())
+
+		enc2, err := NewCrypto([]byte("other-secret-key-5678"))
+		require.NoError(t, err)
+		store2, err := New(dbPath, WithEncryptor(enc2))
+		require.NoError(t, err)
+		defer store2.Close()
+		var before time.Time
+		require.NoError(t, store2.db.Get(&before, "SELECT updated_at FROM kv WHERE key = ?", "secrets/pw"))
+
+		_, err = store2.SetNotes(t.Context(), "secrets/pw", "new", time.Time{})
+		require.Error(t, err)
+
+		var row struct {
+			Notes     string    `db:"notes"`
+			UpdatedAt time.Time `db:"updated_at"`
+		}
+		require.NoError(t, store2.db.Get(&row, "SELECT notes, updated_at FROM kv WHERE key = ?", "secrets/pw"))
+		assert.Equal(t, "old", row.Notes)
+		assert.Equal(t, before, row.UpdatedAt)
+	})
 }
 
 func TestStore_Migration(t *testing.T) {
@@ -492,8 +706,12 @@ func TestStore_Migration(t *testing.T) {
 		assert.Equal(t, []byte("legacy-value"), value)
 		assert.Equal(t, "text", format, "migrated row should have default format 'text'")
 
+		entry, err := store.GetEntry(t.Context(), "legacy-key")
+		require.NoError(t, err)
+		assert.Empty(t, entry.Notes, "migrated row should have empty notes")
+
 		// verify new data can be written with format
-		_, err = store.Set(t.Context(), "new-key", []byte("new-value"), "json")
+		_, _, err = store.Set(t.Context(), "new-key", Write{Value: []byte("new-value"), Format: "json"})
 		require.NoError(t, err)
 
 		value, format, err = store.GetWithFormat(t.Context(), "new-key")
@@ -514,7 +732,7 @@ func TestStore_Migration(t *testing.T) {
 		store1, err := New(dbPath)
 		require.NoError(t, err)
 
-		_, err = store1.Set(t.Context(), "test-key", []byte("test-value"), "yaml")
+		_, _, err = store1.Set(t.Context(), "test-key", Write{Value: []byte("test-value"), Format: "yaml"})
 		require.NoError(t, err)
 		require.NoError(t, store1.Close())
 
@@ -536,14 +754,14 @@ func TestStore_SetWithVersion(t *testing.T) {
 			store := newTestStore(t, engine)
 
 			t.Run("success when version matches", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "ver/versioned", []byte("initial"), "text")
+				_, _, err := store.Set(t.Context(), "ver/versioned", Write{Value: []byte("initial"), Format: "text"})
 				require.NoError(t, err)
 
 				info, err := store.GetInfo(t.Context(), "ver/versioned")
 				require.NoError(t, err)
 
 				// update with matching version
-				err = store.SetWithVersion(t.Context(), "ver/versioned", []byte("updated"), "json", info.UpdatedAt)
+				_, err = store.SetWithVersion(t.Context(), "ver/versioned", Write{Value: []byte("updated"), Format: "json"}, info.UpdatedAt)
 				require.NoError(t, err)
 
 				// verify update succeeded
@@ -554,7 +772,7 @@ func TestStore_SetWithVersion(t *testing.T) {
 			})
 
 			t.Run("conflict when version mismatch", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "ver/conflict-key", []byte("original"), "text")
+				_, _, err := store.Set(t.Context(), "ver/conflict-key", Write{Value: []byte("original"), Format: "text"})
 				require.NoError(t, err)
 
 				// get initial version
@@ -563,11 +781,11 @@ func TestStore_SetWithVersion(t *testing.T) {
 
 				// simulate concurrent update
 				time.Sleep(1100 * time.Millisecond) // ensure timestamp changes
-				_, err = store.Set(t.Context(), "ver/conflict-key", []byte("concurrent-update"), "yaml")
+				_, _, err = store.Set(t.Context(), "ver/conflict-key", Write{Value: []byte("concurrent-update"), Format: "yaml"})
 				require.NoError(t, err)
 
 				// try to update with old version
-				err = store.SetWithVersion(t.Context(), "ver/conflict-key", []byte("my-update"), "json", info1.UpdatedAt)
+				_, err = store.SetWithVersion(t.Context(), "ver/conflict-key", Write{Value: []byte("my-update"), Format: "json"}, info1.UpdatedAt)
 				require.Error(t, err)
 				require.ErrorIs(t, err, ErrConflict)
 
@@ -581,7 +799,7 @@ func TestStore_SetWithVersion(t *testing.T) {
 			})
 
 			t.Run("not found when key deleted", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "ver/to-delete", []byte("value"), "text")
+				_, _, err := store.Set(t.Context(), "ver/to-delete", Write{Value: []byte("value"), Format: "text"})
 				require.NoError(t, err)
 
 				info, err := store.GetInfo(t.Context(), "ver/to-delete")
@@ -592,13 +810,13 @@ func TestStore_SetWithVersion(t *testing.T) {
 				require.NoError(t, err)
 
 				// try to update deleted key
-				err = store.SetWithVersion(t.Context(), "ver/to-delete", []byte("update"), "text", info.UpdatedAt)
+				_, err = store.SetWithVersion(t.Context(), "ver/to-delete", Write{Value: []byte("update"), Format: "text"}, info.UpdatedAt)
 				require.ErrorIs(t, err, ErrNotFound)
 			})
 
 			t.Run("zero time behaves like regular set", func(t *testing.T) {
 				// create new key with zero time
-				err := store.SetWithVersion(t.Context(), "ver/zero-time", []byte("value1"), "text", time.Time{})
+				_, err := store.SetWithVersion(t.Context(), "ver/zero-time", Write{Value: []byte("value1"), Format: "text"}, time.Time{})
 				require.NoError(t, err)
 
 				value, err := store.Get(t.Context(), "ver/zero-time")
@@ -606,7 +824,7 @@ func TestStore_SetWithVersion(t *testing.T) {
 				assert.Equal(t, []byte("value1"), value)
 
 				// update with zero time (no version check)
-				err = store.SetWithVersion(t.Context(), "ver/zero-time", []byte("value2"), "json", time.Time{})
+				_, err = store.SetWithVersion(t.Context(), "ver/zero-time", Write{Value: []byte("value2"), Format: "json"}, time.Time{})
 				require.NoError(t, err)
 
 				value, format, err := store.GetWithFormat(t.Context(), "ver/zero-time")
@@ -616,13 +834,13 @@ func TestStore_SetWithVersion(t *testing.T) {
 			})
 
 			t.Run("empty format defaults to text", func(t *testing.T) {
-				_, err := store.Set(t.Context(), "ver/empty-fmt", []byte("val"), "text")
+				_, _, err := store.Set(t.Context(), "ver/empty-fmt", Write{Value: []byte("val"), Format: "text"})
 				require.NoError(t, err)
 
 				info, err := store.GetInfo(t.Context(), "ver/empty-fmt")
 				require.NoError(t, err)
 
-				err = store.SetWithVersion(t.Context(), "ver/empty-fmt", []byte("updated"), "", info.UpdatedAt)
+				_, err = store.SetWithVersion(t.Context(), "ver/empty-fmt", Write{Value: []byte("updated"), Format: ""}, info.UpdatedAt)
 				require.NoError(t, err)
 
 				_, format, err := store.GetWithFormat(t.Context(), "ver/empty-fmt")
@@ -633,7 +851,7 @@ func TestStore_SetWithVersion(t *testing.T) {
 			t.Run("works with unix nano timestamp round-trip", func(t *testing.T) {
 				// this test verifies that nanosecond-precision timestamps survive round-trip
 				// through UnixNano() -> time.Unix(0, nanos) conversion (used by web UI)
-				_, err := store.Set(t.Context(), "ver/unix-roundtrip", []byte("initial"), "text")
+				_, _, err := store.Set(t.Context(), "ver/unix-roundtrip", Write{Value: []byte("initial"), Format: "text"})
 				require.NoError(t, err)
 
 				info, err := store.GetInfo(t.Context(), "ver/unix-roundtrip")
@@ -644,7 +862,7 @@ func TestStore_SetWithVersion(t *testing.T) {
 				reconstructed := time.Unix(0, unixNanos).UTC()
 
 				// update with reconstructed timestamp should succeed
-				err = store.SetWithVersion(t.Context(), "ver/unix-roundtrip", []byte("updated"), "json", reconstructed)
+				_, err = store.SetWithVersion(t.Context(), "ver/unix-roundtrip", Write{Value: []byte("updated"), Format: "json"}, reconstructed)
 				require.NoError(t, err, "update with unix-nano-reconstructed timestamp should succeed")
 
 				// verify update worked
@@ -833,7 +1051,7 @@ func TestStore_Secrets_CRUD(t *testing.T) {
 			prefix := "sec/crud/" + engine + "/"
 
 			t.Run("set and get secret", func(t *testing.T) {
-				_, err := store.Set(ctx, prefix+"secrets/db/password", []byte("super-secret"), "text")
+				_, _, err := store.Set(ctx, prefix+"secrets/db/password", Write{Value: []byte("super-secret"), Format: "text"})
 				require.NoError(t, err)
 
 				value, err := store.Get(ctx, prefix+"secrets/db/password")
@@ -842,7 +1060,7 @@ func TestStore_Secrets_CRUD(t *testing.T) {
 			})
 
 			t.Run("set and get secret with format", func(t *testing.T) {
-				_, err := store.Set(ctx, prefix+"app/secrets/config", []byte(`{"key":"secret"}`), "json")
+				_, _, err := store.Set(ctx, prefix+"app/secrets/config", Write{Value: []byte(`{"key":"secret"}`), Format: "json"})
 				require.NoError(t, err)
 
 				value, format, err := store.GetWithFormat(ctx, prefix+"app/secrets/config")
@@ -852,10 +1070,10 @@ func TestStore_Secrets_CRUD(t *testing.T) {
 			})
 
 			t.Run("update secret", func(t *testing.T) {
-				_, err := store.Set(ctx, prefix+"secrets/update-test", []byte("original"), "text")
+				_, _, err := store.Set(ctx, prefix+"secrets/update-test", Write{Value: []byte("original"), Format: "text"})
 				require.NoError(t, err)
 
-				_, err = store.Set(ctx, prefix+"secrets/update-test", []byte("updated"), "text")
+				_, _, err = store.Set(ctx, prefix+"secrets/update-test", Write{Value: []byte("updated"), Format: "text"})
 				require.NoError(t, err)
 
 				value, err := store.Get(ctx, prefix+"secrets/update-test")
@@ -864,7 +1082,7 @@ func TestStore_Secrets_CRUD(t *testing.T) {
 			})
 
 			t.Run("delete secret", func(t *testing.T) {
-				_, err := store.Set(ctx, prefix+"secrets/delete-test", []byte("to-delete"), "text")
+				_, _, err := store.Set(ctx, prefix+"secrets/delete-test", Write{Value: []byte("to-delete"), Format: "text"})
 				require.NoError(t, err)
 
 				err = store.Delete(ctx, prefix+"secrets/delete-test")
@@ -875,7 +1093,7 @@ func TestStore_Secrets_CRUD(t *testing.T) {
 			})
 
 			t.Run("get info for secret", func(t *testing.T) {
-				_, err := store.Set(ctx, prefix+"secrets/info-test", []byte("test-value"), "yaml")
+				_, _, err := store.Set(ctx, prefix+"secrets/info-test", Write{Value: []byte("test-value"), Format: "yaml"})
 				require.NoError(t, err)
 
 				info, err := store.GetInfo(ctx, prefix+"secrets/info-test")
@@ -887,7 +1105,7 @@ func TestStore_Secrets_CRUD(t *testing.T) {
 			})
 
 			t.Run("get info for non-secret", func(t *testing.T) {
-				_, err := store.Set(ctx, prefix+"config/database", []byte("test"), "text")
+				_, _, err := store.Set(ctx, prefix+"config/database", Write{Value: []byte("test"), Format: "text"})
 				require.NoError(t, err)
 
 				info, err := store.GetInfo(ctx, prefix+"config/database")
@@ -899,7 +1117,7 @@ func TestStore_Secrets_CRUD(t *testing.T) {
 			t.Run("secret value is encrypted in database", func(t *testing.T) {
 				secretValue := []byte("plaintext-secret")
 				key := prefix + "secrets/encrypted-check"
-				_, err := store.Set(ctx, key, secretValue, "text")
+				_, _, err := store.Set(ctx, key, Write{Value: secretValue, Format: "text"})
 				require.NoError(t, err)
 
 				// read raw value from database
@@ -919,7 +1137,7 @@ func TestStore_Secrets_CRUD(t *testing.T) {
 			t.Run("regular key is not encrypted", func(t *testing.T) {
 				regularValue := []byte("regular-value")
 				key := prefix + "config/regular"
-				_, err := store.Set(ctx, key, regularValue, "text")
+				_, _, err := store.Set(ctx, key, Write{Value: regularValue, Format: "text"})
 				require.NoError(t, err)
 
 				// read raw value from database
@@ -953,7 +1171,7 @@ func TestStore_Secrets_ZKPrecedence(t *testing.T) {
 				require.NoError(t, err)
 				key := prefix + "secrets/zk-api-key"
 
-				_, err = store.Set(ctx, key, zkValue, "text")
+				_, _, err = store.Set(ctx, key, Write{Value: zkValue, Format: "text"})
 				require.NoError(t, err)
 
 				// get should return the ZK value as-is (not decrypted by server)
@@ -967,7 +1185,7 @@ func TestStore_Secrets_ZKPrecedence(t *testing.T) {
 				require.NoError(t, err)
 				key := prefix + "app/secrets/zk-creds"
 
-				_, err = store.Set(ctx, key, zkValue, "text")
+				_, _, err = store.Set(ctx, key, Write{Value: zkValue, Format: "text"})
 				require.NoError(t, err)
 
 				info, err := store.GetInfo(ctx, key)
@@ -981,7 +1199,7 @@ func TestStore_Secrets_ZKPrecedence(t *testing.T) {
 				require.NoError(t, err)
 				key := prefix + "secrets/raw-check"
 
-				_, err = store.Set(ctx, key, zkValue, "text")
+				_, _, err = store.Set(ctx, key, Write{Value: zkValue, Format: "text"})
 				require.NoError(t, err)
 
 				// check raw value in database - should have $ZK$ prefix, not encrypted
@@ -997,7 +1215,7 @@ func TestStore_Secrets_ZKPrecedence(t *testing.T) {
 				require.NoError(t, err)
 				key := prefix + "secrets/format-test"
 
-				_, err = store.Set(ctx, key, zkValue, "json")
+				_, _, err = store.Set(ctx, key, Write{Value: zkValue, Format: "json"})
 				require.NoError(t, err)
 
 				value, format, err := store.GetWithFormat(ctx, key)
@@ -1012,7 +1230,7 @@ func TestStore_Secrets_ZKPrecedence(t *testing.T) {
 				key := prefix + "secrets/version-test"
 
 				// first set
-				_, err = store.Set(ctx, key, zkValue, "text")
+				_, _, err = store.Set(ctx, key, Write{Value: zkValue, Format: "text"})
 				require.NoError(t, err)
 
 				// get current version
@@ -1022,7 +1240,7 @@ func TestStore_Secrets_ZKPrecedence(t *testing.T) {
 				// update with version
 				newZKValue, err := zk.Encrypt([]byte("updated-version-value"))
 				require.NoError(t, err)
-				err = store.SetWithVersion(ctx, key, newZKValue, "text", info.UpdatedAt)
+				_, err = store.SetWithVersion(ctx, key, Write{Value: newZKValue, Format: "text"}, info.UpdatedAt)
 				require.NoError(t, err)
 
 				// verify updated value
@@ -1054,7 +1272,7 @@ func TestStore_ZKPayload_Validation(t *testing.T) {
 			t.Run("rejected in secrets paths", func(t *testing.T) {
 				for _, tc := range invalidPayloads {
 					t.Run(tc.name, func(t *testing.T) {
-						_, err := store.Set(ctx, prefix+"secrets/key", tc.value, "text")
+						_, _, err := store.Set(ctx, prefix+"secrets/key", Write{Value: tc.value, Format: "text"})
 						assert.ErrorIs(t, err, ErrInvalidZKPayload)
 					})
 				}
@@ -1064,7 +1282,7 @@ func TestStore_ZKPayload_Validation(t *testing.T) {
 				for _, tc := range invalidPayloads {
 					t.Run(tc.name, func(t *testing.T) {
 						key := prefix + "regular/" + tc.name
-						_, err := store.Set(ctx, key, tc.value, "text")
+						_, _, err := store.Set(ctx, key, Write{Value: tc.value, Format: "text"})
 						require.NoError(t, err, "invalid ZK should be allowed in non-secrets paths")
 
 						// verify it's stored as-is
@@ -1076,8 +1294,9 @@ func TestStore_ZKPayload_Validation(t *testing.T) {
 			})
 
 			t.Run("SetWithVersion rejects invalid ZK payload in secrets path", func(t *testing.T) {
-				err := store.SetWithVersion(ctx, prefix+"secrets/invalid-zk",
-					[]byte("$ZK$invalid!!!"), "text", time.Now())
+				_, err := store.SetWithVersion(ctx, prefix+"secrets/invalid-zk", Write{Value: []byte("$ZK$invalid!!!"), Format: "text"},
+					time.Now())
+
 				assert.ErrorIs(t, err, ErrInvalidZKPayload)
 			})
 		})
@@ -1092,7 +1311,7 @@ func TestStore_Secrets_WithoutEncryptor(t *testing.T) {
 			prefix := "sec/noenc/" + engine + "/"
 
 			t.Run("set secret returns error", func(t *testing.T) {
-				_, err := store.Set(ctx, prefix+"secrets/test", []byte("value"), "text")
+				_, _, err := store.Set(ctx, prefix+"secrets/test", Write{Value: []byte("value"), Format: "text"})
 				assert.ErrorIs(t, err, ErrSecretsNotConfigured)
 			})
 
@@ -1107,7 +1326,7 @@ func TestStore_Secrets_WithoutEncryptor(t *testing.T) {
 			})
 
 			t.Run("regular keys work without encryptor", func(t *testing.T) {
-				_, err := store.Set(ctx, prefix+"config/regular", []byte("value"), "text")
+				_, _, err := store.Set(ctx, prefix+"config/regular", Write{Value: []byte("value"), Format: "text"})
 				require.NoError(t, err)
 
 				value, err := store.Get(ctx, prefix+"config/regular")
@@ -1138,13 +1357,13 @@ func TestStore_Secrets_ListFilter(t *testing.T) {
 			prefix := "sec/filter/" + engine + "/"
 
 			// create mix of secret and regular keys
-			_, err := store.Set(ctx, prefix+"config/db", []byte("v1"), "text")
+			_, _, err := store.Set(ctx, prefix+"config/db", Write{Value: []byte("v1"), Format: "text"})
 			require.NoError(t, err)
-			_, err = store.Set(ctx, prefix+"config/app", []byte("v2"), "text")
+			_, _, err = store.Set(ctx, prefix+"config/app", Write{Value: []byte("v2"), Format: "text"})
 			require.NoError(t, err)
-			_, err = store.Set(ctx, prefix+"secrets/db/password", []byte("s1"), "text")
+			_, _, err = store.Set(ctx, prefix+"secrets/db/password", Write{Value: []byte("s1"), Format: "text"})
 			require.NoError(t, err)
-			_, err = store.Set(ctx, prefix+"app/secrets/key", []byte("s2"), "text")
+			_, _, err = store.Set(ctx, prefix+"app/secrets/key", Write{Value: []byte("s2"), Format: "text"})
 			require.NoError(t, err)
 
 			t.Run("list all keys", func(t *testing.T) {
@@ -1208,13 +1427,13 @@ func TestStore_Secrets_SetWithVersion(t *testing.T) {
 			prefix := "sec/ver/" + engine + "/"
 
 			t.Run("update secret with correct version", func(t *testing.T) {
-				_, err := store.Set(ctx, prefix+"secrets/versioned", []byte("v1"), "text")
+				_, _, err := store.Set(ctx, prefix+"secrets/versioned", Write{Value: []byte("v1"), Format: "text"})
 				require.NoError(t, err)
 
 				info, err := store.GetInfo(ctx, prefix+"secrets/versioned")
 				require.NoError(t, err)
 
-				err = store.SetWithVersion(ctx, prefix+"secrets/versioned", []byte("v2"), "text", info.UpdatedAt)
+				_, err = store.SetWithVersion(ctx, prefix+"secrets/versioned", Write{Value: []byte("v2"), Format: "text"}, info.UpdatedAt)
 				require.NoError(t, err)
 
 				value, err := store.Get(ctx, prefix+"secrets/versioned")
@@ -1225,14 +1444,14 @@ func TestStore_Secrets_SetWithVersion(t *testing.T) {
 			t.Run("update secret without encryptor returns error", func(t *testing.T) {
 				storeNoEnc := newTestStore(t, engine)
 
-				err := storeNoEnc.SetWithVersion(ctx, prefix+"secrets/test", []byte("v"), "text", time.Now())
+				_, err := storeNoEnc.SetWithVersion(ctx, prefix+"secrets/test", Write{Value: []byte("v"), Format: "text"}, time.Now())
 				assert.ErrorIs(t, err, ErrSecretsNotConfigured)
 			})
 
 			t.Run("conflict returns decrypted secret value", func(t *testing.T) {
 				secretValue := "super-secret-password"
 				key := prefix + "secrets/conflict-key"
-				_, err := store.Set(ctx, key, []byte(secretValue), "text")
+				_, _, err := store.Set(ctx, key, Write{Value: []byte(secretValue), Format: "text"})
 				require.NoError(t, err)
 
 				// get initial version
@@ -1242,11 +1461,11 @@ func TestStore_Secrets_SetWithVersion(t *testing.T) {
 				// simulate concurrent update
 				time.Sleep(1100 * time.Millisecond) // ensure timestamp differs
 				concurrentValue := "concurrent-secret-value"
-				_, err = store.Set(ctx, key, []byte(concurrentValue), "yaml")
+				_, _, err = store.Set(ctx, key, Write{Value: []byte(concurrentValue), Format: "yaml"})
 				require.NoError(t, err)
 
 				// try to update with old version - should get conflict
-				err = store.SetWithVersion(ctx, key, []byte("my-attempt"), "json", info1.UpdatedAt)
+				_, err = store.SetWithVersion(ctx, key, Write{Value: []byte("my-attempt"), Format: "json"}, info1.UpdatedAt)
 				require.ErrorIs(t, err, ErrConflict)
 
 				// verify ConflictError returns decrypted value, not encrypted ciphertext

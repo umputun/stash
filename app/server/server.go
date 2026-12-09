@@ -50,8 +50,10 @@ type KVStore interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 	GetWithFormat(ctx context.Context, key string) ([]byte, string, error)
 	GetInfo(ctx context.Context, key string) (store.KeyInfo, error)
-	Set(ctx context.Context, key string, value []byte, format string) (created bool, err error)
-	SetWithVersion(ctx context.Context, key string, value []byte, format string, expectedVersion time.Time) error
+	GetEntry(ctx context.Context, key string) (store.Entry, error)
+	Set(ctx context.Context, key string, w store.Write) (created bool, notes string, err error)
+	SetWithVersion(ctx context.Context, key string, w store.Write, expectedVersion time.Time) (notes string, err error)
+	SetNotes(ctx context.Context, key, notes string, expectedVersion time.Time) (store.Entry, error)
 	Delete(ctx context.Context, key string) error
 	List(ctx context.Context, filter enum.SecretsFilter) ([]store.KeyInfo, error)
 	SecretsEnabled() bool
@@ -61,7 +63,7 @@ type KVStore interface {
 type GitService interface {
 	Record(write func() (git.CommitRequest, error)) error
 	History(key string, limit int) ([]git.HistoryEntry, error)
-	GetRevision(key string, rev string) ([]byte, string, error)
+	GetRevision(key string, rev string) (git.KeyValue, error)
 }
 
 // Validator defines the interface for format validation.
@@ -278,6 +280,13 @@ func (s *Server) routes() http.Handler {
 		if s.SSE != nil {
 			kv.Handle("GET /subscribe/{key...}", s.SSE)
 		}
+	})
+
+	// notes API routes, guarded and audited like the kv routes
+	router.Mount("/notes").Route(func(notes *routegroup.Bundle) {
+		notes.Use(s.auditMiddleware())
+		notes.Use(tokenAuth)
+		s.apiHandler.RegisterNotes(notes)
 	})
 
 	// audit query route (admin only, requires auth)

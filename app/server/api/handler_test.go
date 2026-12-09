@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -262,7 +263,7 @@ func TestHandler_HandleGet(t *testing.T) {
 func TestHandler_HandleSet(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 		}
 		auth := noopAuthMock()
 		h := New(Deps{Store: st, Auth: auth, Validator: defaultFormatValidator()})
@@ -275,13 +276,13 @@ func TestHandler_HandleSet(t *testing.T) {
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
 		assert.Equal(t, "newkey", st.SetCalls()[0].Key)
-		assert.Equal(t, "newvalue", string(st.SetCalls()[0].Value))
-		assert.Equal(t, "text", st.SetCalls()[0].Format) // default format
+		assert.Equal(t, "newvalue", string(st.SetCalls()[0].W.Value))
+		assert.Equal(t, "text", st.SetCalls()[0].W.Format) // default format
 	})
 
 	t.Run("with format header", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 		}
 		auth := noopAuthMock()
 		h := New(Deps{Store: st, Auth: auth, Validator: defaultFormatValidator()})
@@ -294,12 +295,12 @@ func TestHandler_HandleSet(t *testing.T) {
 
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
-		assert.Equal(t, "json", st.SetCalls()[0].Format)
+		assert.Equal(t, "json", st.SetCalls()[0].W.Format)
 	})
 
 	t.Run("with format query param", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 		}
 		auth := noopAuthMock()
 		h := New(Deps{Store: st, Auth: auth, Validator: defaultFormatValidator()})
@@ -311,12 +312,12 @@ func TestHandler_HandleSet(t *testing.T) {
 
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
-		assert.Equal(t, "yaml", st.SetCalls()[0].Format)
+		assert.Equal(t, "yaml", st.SetCalls()[0].W.Format)
 	})
 
 	t.Run("invalid format defaults to text", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 		}
 		auth := noopAuthMock()
 		h := New(Deps{Store: st, Auth: auth, Validator: defaultFormatValidator()})
@@ -329,7 +330,7 @@ func TestHandler_HandleSet(t *testing.T) {
 
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
-		assert.Equal(t, "text", st.SetCalls()[0].Format)
+		assert.Equal(t, "text", st.SetCalls()[0].W.Format)
 	})
 
 	t.Run("empty key", func(t *testing.T) {
@@ -347,7 +348,9 @@ func TestHandler_HandleSet(t *testing.T) {
 
 	t.Run("store error", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) { return false, errors.New("db error") },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
+				return false, "", errors.New("db error")
+			},
 		}
 		auth := noopAuthMock()
 		h := New(Deps{Store: st, Auth: auth, Validator: defaultFormatValidator()})
@@ -362,8 +365,8 @@ func TestHandler_HandleSet(t *testing.T) {
 
 	t.Run("secrets not configured returns 400", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) {
-				return false, store.ErrSecretsNotConfigured
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
+				return false, "", store.ErrSecretsNotConfigured
 			},
 		}
 		auth := noopAuthMock()
@@ -380,8 +383,8 @@ func TestHandler_HandleSet(t *testing.T) {
 
 	t.Run("invalid ZK payload returns 400", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) {
-				return false, store.ErrInvalidZKPayload
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
+				return false, "", store.ErrInvalidZKPayload
 			},
 		}
 		auth := noopAuthMock()
@@ -646,7 +649,7 @@ func recordingGit() (*mocks.GitServiceMock, *[]git.CommitRequest) {
 func TestHandler_HandleSet_WithGit(t *testing.T) {
 	t.Run("records the write", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 		}
 		gitMock, reqs := recordingGit()
 		h := New(Deps{Store: st, Auth: noopAuthMock(), Validator: defaultFormatValidator(), Git: gitMock})
@@ -662,9 +665,30 @@ func TestHandler_HandleSet_WithGit(t *testing.T) {
 			Author: git.DefaultAuthor()}, (*reqs)[0])
 	})
 
+	t.Run("commits the stored notes", func(t *testing.T) {
+		st := &mocks.KVStoreMock{
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) { return false, "kept note", nil },
+		}
+		gitMock, reqs := recordingGit()
+		h := New(Deps{Store: st, Auth: noopAuthMock(), Validator: defaultFormatValidator(), Git: gitMock})
+
+		req := httptest.NewRequest(http.MethodPut, "/kv/testkey", strings.NewReader("testvalue"))
+		req.SetPathValue("key", "testkey")
+		rec := httptest.NewRecorder()
+		h.handleSet(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetCalls(), 1)
+		assert.Nil(t, st.SetCalls()[0].W.Notes)
+		require.Len(t, *reqs, 1)
+		assert.Equal(t, "kept note", (*reqs)[0].Notes)
+	})
+
 	t.Run("db error records nothing", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) { return false, errors.New("db error") },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
+				return false, "", errors.New("db error")
+			},
 		}
 		gitMock, reqs := recordingGit()
 		h := New(Deps{Store: st, Auth: noopAuthMock(), Validator: defaultFormatValidator(), Git: gitMock})
@@ -717,7 +741,7 @@ func TestHandler_HandleDelete_WithGit(t *testing.T) {
 func TestHandler_HandleSet_PublishesEvent(t *testing.T) {
 	t.Run("create event", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 		}
 		eventsMock := &mocks.EventPublisherMock{
 			PublishFunc: func(key string, action enum.AuditAction) {},
@@ -737,7 +761,7 @@ func TestHandler_HandleSet_PublishesEvent(t *testing.T) {
 
 	t.Run("update event", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) { return false, nil },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) { return false, "", nil },
 		}
 		eventsMock := &mocks.EventPublisherMock{
 			PublishFunc: func(key string, action enum.AuditAction) {},
@@ -856,7 +880,7 @@ func TestHandler_HandleHistory(t *testing.T) {
 			HistoryFunc: func(key string, limit int) ([]git.HistoryEntry, error) {
 				if key == "testkey" {
 					return []git.HistoryEntry{
-						{Hash: "abc123", Author: "admin", Operation: "set", Format: "json", Value: []byte(`{"foo":"bar"}`)},
+						{Hash: "abc123", Author: "admin", Operation: "set", Format: "json", Notes: "first note", Value: []byte(`{"foo":"bar"}`)},
 						{Hash: "def456", Author: "admin", Operation: "set", Format: "json", Value: []byte(`{"foo":"old"}`)},
 					}, nil
 				}
@@ -874,6 +898,7 @@ func TestHandler_HandleHistory(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "abc123")
 		assert.Contains(t, rec.Body.String(), "def456")
 		assert.Contains(t, rec.Body.String(), `"operation":"set"`)
+		assert.Contains(t, rec.Body.String(), `"notes":"first note"`)
 	})
 
 	t.Run("git not enabled returns 503", func(t *testing.T) {
@@ -952,4 +977,122 @@ func TestHandler_HandleHistory(t *testing.T) {
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
 		assert.Contains(t, rec.Body.String(), "failed to get history")
 	})
+}
+
+func TestHandler_HandleGetNotes(t *testing.T) {
+	tests := []struct {
+		name     string
+		key      string
+		info     store.KeyInfo
+		err      error
+		wantCode int
+		wantBody string
+	}{
+		{name: "returns notes", key: "app/db", info: store.KeyInfo{Notes: "rotate monthly"}, wantCode: http.StatusOK,
+			wantBody: "rotate monthly"},
+		{name: "empty notes", key: "app/db", wantCode: http.StatusOK},
+		{name: "missing key", key: "app/db", err: store.ErrNotFound, wantCode: http.StatusNotFound},
+		{name: "secrets not configured", key: "app/secrets/db", err: store.ErrSecretsNotConfigured, wantCode: http.StatusBadRequest},
+		{name: "store error", key: "app/db", err: errors.New("db error"), wantCode: http.StatusInternalServerError},
+		{name: "empty key", key: "", wantCode: http.StatusBadRequest},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &mocks.KVStoreMock{
+				GetInfoFunc: func(context.Context, string) (store.KeyInfo, error) { return tc.info, tc.err },
+			}
+			h := New(Deps{Store: st, Auth: noopAuthMock(), Validator: defaultFormatValidator()})
+
+			req := httptest.NewRequest(http.MethodGet, "/notes/"+tc.key, http.NoBody)
+			req.SetPathValue("key", tc.key)
+			rec := httptest.NewRecorder()
+			h.handleGetNotes(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			if tc.wantCode != http.StatusOK {
+				return
+			}
+			assert.Equal(t, tc.wantBody, rec.Body.String())
+			assert.Equal(t, "text/plain; charset=utf-8", rec.Header().Get("Content-Type"))
+			assert.Equal(t, "sandbox", rec.Header().Get("Content-Security-Policy"))
+			assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
+		})
+	}
+}
+
+func TestHandler_HandleSetNotes(t *testing.T) {
+	entry := store.Entry{Value: []byte(`{"a":1}`), Format: "json"}
+
+	t.Run("sets notes and records them in git", func(t *testing.T) {
+		st := &mocks.KVStoreMock{
+			SetNotesFunc: func(context.Context, string, string, time.Time) (store.Entry, error) { return entry, nil },
+		}
+		gitMock, reqs := recordingGit()
+		events := &mocks.EventPublisherMock{PublishFunc: func(string, enum.AuditAction) {}}
+		h := New(Deps{Store: st, Auth: noopAuthMock(), Validator: defaultFormatValidator(), Git: gitMock, Events: events})
+
+		req := httptest.NewRequest(http.MethodPut, "/notes/app/db", strings.NewReader("rotate monthly"))
+		req.SetPathValue("key", "app/db")
+		rec := httptest.NewRecorder()
+		h.handleSetNotes(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetNotesCalls(), 1)
+		assert.Equal(t, "app/db", st.SetNotesCalls()[0].Key)
+		assert.Equal(t, "rotate monthly", st.SetNotesCalls()[0].Notes)
+		assert.True(t, st.SetNotesCalls()[0].ExpectedVersion.IsZero())
+		require.Len(t, *reqs, 1)
+		assert.Equal(t, git.CommitRequest{Key: "app/db", Value: entry.Value, Operation: "update", Format: "json",
+			Notes: "rotate monthly", Author: git.DefaultAuthor()}, (*reqs)[0])
+		require.Len(t, events.PublishCalls(), 1)
+		assert.Equal(t, enum.AuditActionUpdate, events.PublishCalls()[0].Action)
+	})
+
+	t.Run("empty body clears notes", func(t *testing.T) {
+		st := &mocks.KVStoreMock{
+			SetNotesFunc: func(context.Context, string, string, time.Time) (store.Entry, error) { return entry, nil },
+		}
+		h := New(Deps{Store: st, Auth: noopAuthMock(), Validator: defaultFormatValidator()})
+
+		req := httptest.NewRequest(http.MethodPut, "/notes/app/db", http.NoBody)
+		req.SetPathValue("key", "app/db")
+		rec := httptest.NewRecorder()
+		h.handleSetNotes(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetNotesCalls(), 1)
+		assert.Empty(t, st.SetNotesCalls()[0].Notes)
+	})
+
+	tests := []struct {
+		name     string
+		key      string
+		body     string
+		err      error
+		wantCode int
+	}{
+		{name: "missing key", key: "app/db", body: "n", err: store.ErrNotFound, wantCode: http.StatusNotFound},
+		{name: "secrets not configured", key: "app/secrets/db", body: "n", err: store.ErrSecretsNotConfigured,
+			wantCode: http.StatusBadRequest},
+		{name: "store error", key: "app/db", body: "n", err: errors.New("db error"), wantCode: http.StatusInternalServerError},
+		{name: "invalid notes", key: "app/db", body: "a\x00b", err: store.ErrInvalidNotes, wantCode: http.StatusBadRequest},
+		{name: "empty key", key: "", body: "n", wantCode: http.StatusBadRequest},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &mocks.KVStoreMock{
+				SetNotesFunc: func(context.Context, string, string, time.Time) (store.Entry, error) { return store.Entry{}, tc.err },
+			}
+			gitMock, reqs := recordingGit()
+			h := New(Deps{Store: st, Auth: noopAuthMock(), Validator: defaultFormatValidator(), Git: gitMock})
+
+			req := httptest.NewRequest(http.MethodPut, "/notes/"+tc.key, strings.NewReader(tc.body))
+			req.SetPathValue("key", tc.key)
+			rec := httptest.NewRecorder()
+			h.handleSetNotes(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			assert.Empty(t, *reqs)
+		})
+	}
 }

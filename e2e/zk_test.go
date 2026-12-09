@@ -158,10 +158,13 @@ func TestZK_ViewModalShowsBadge(t *testing.T) {
 	assert.Contains(t, badgeText, "Zero-Knowledge Encrypted")
 
 	// edit button should NOT be visible in modal footer
-	editBtn := modal.Locator(`button:has-text("Edit")`)
+	editBtn := modal.Locator(`button:text-is("Edit")`)
 	editVisible, err := editBtn.IsVisible()
 	require.NoError(t, err)
 	assert.False(t, editVisible, "edit button should be hidden in modal for ZK-encrypted keys")
+	notesVisible, err := modal.Locator("#edit-notes-btn").IsVisible()
+	require.NoError(t, err)
+	assert.True(t, notesVisible, "notes-only edit should be offered for ZK-encrypted keys")
 
 	// close modal
 	require.NoError(t, page.Locator("#main-modal .modal-close").Click())

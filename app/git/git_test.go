@@ -1042,37 +1042,30 @@ func TestStore_Head(t *testing.T) {
 	})
 }
 
-func TestParseFormatFromCommit(t *testing.T) {
+func TestParseCommit(t *testing.T) {
 	tests := []struct {
-		name, message, expected string
+		name, message string
+		expected      commitMeta
 	}{
-		{"with format", "set key\n\nkey: test\nformat: json", "json"},
-		{"text format", "set key\n\nkey: test\nformat: text", "text"},
-		{"yaml format", "set key\n\nformat: yaml\nkey: test", "yaml"},
-		{"no format in message", "set key\n\nkey: test", "text"},
-		{"empty message", "", "text"},
-		{"no metadata", "simple commit message", "text"},
+		{"with format", "set key\n\nkey: test\nformat: json", commitMeta{key: "test", operation: "set", format: "json"}},
+		{"text format", "set key\n\nkey: test\nformat: text", commitMeta{key: "test", operation: "set", format: "text"}},
+		{"yaml format", "set key\n\nformat: yaml\nkey: test", commitMeta{key: "test", operation: "set", format: "yaml"}},
+		{"no format in message", "set key\n\nkey: test", commitMeta{key: "test", operation: "set", format: "text"}},
+		{"no metadata", "simple commit message", commitMeta{operation: "simple", format: "text"}},
+		{"with operation", "set key\n\noperation: set\nkey: test", commitMeta{key: "test", operation: "set", format: "text"}},
+		{"delete operation", "delete key\n\noperation: delete\nkey: test", commitMeta{key: "test", operation: "delete", format: "text"}},
+		{"delete fallback", "delete key\n\nkey: test", commitMeta{key: "test", operation: "delete", format: "text"}},
+		{"empty message", "", commitMeta{operation: "unknown", format: "text"}},
+		{"notes block", "set k\n\noperation: set\nkey: k\nformat: json\n\nnotes:\nline1\nline2",
+			commitMeta{key: "k", operation: "set", format: "json", notes: "line1\nline2"}},
+		{"notes cannot pose as metadata", "set k\n\noperation: set\nkey: k\n\nnotes:\nkey: other\nformat: yaml\noperation: delete",
+			commitMeta{key: "k", operation: "set", format: "text", notes: "key: other\nformat: yaml\noperation: delete"}},
+		{"notes keep a repeated marker", "set k\n\nkey: k\nformat: text\n\nnotes:\na\n\nnotes:\nb",
+			commitMeta{key: "k", operation: "set", format: "text", notes: "a\n\nnotes:\nb"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, (&Store{}).parseFormatFromCommit(tc.message))
-		})
-	}
-}
-
-func TestParseOperationFromCommit(t *testing.T) {
-	tests := []struct {
-		name, message, expected string
-	}{
-		{"with operation", "set key\n\noperation: set\nkey: test", "set"},
-		{"delete operation", "delete key\n\noperation: delete\nkey: test", "delete"},
-		{"fallback to first word", "set key\n\nkey: test", "set"},
-		{"delete fallback", "delete key\n\nkey: test", "delete"},
-		{"empty message", "", "unknown"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, (&Store{}).parseOperationFromCommit(tc.message))
+			assert.Equal(t, tc.expected, (&Store{}).parseCommit(tc.message))
 		})
 	}
 }
@@ -1255,10 +1248,10 @@ func TestStore_GetRevision(t *testing.T) {
 		}))
 
 		// get value at first revision
-		value, format, err := store.GetRevision("key", hash1)
+		kv, err := store.GetRevision("key", hash1)
 		require.NoError(t, err)
-		assert.Equal(t, []byte("v1"), value)
-		assert.Equal(t, "text", format)
+		assert.Equal(t, []byte("v1"), kv.Value)
+		assert.Equal(t, "text", kv.Format)
 	})
 
 	t.Run("returns value at short hash", func(t *testing.T) {
@@ -1276,10 +1269,10 @@ func TestStore_GetRevision(t *testing.T) {
 		require.NoError(t, err)
 		shortHash := head.Hash().String()[:7]
 
-		value, format, err := store.GetRevision("key", shortHash)
+		kv, err := store.GetRevision("key", shortHash)
 		require.NoError(t, err)
-		assert.Equal(t, []byte("v1"), value)
-		assert.Equal(t, "json", format)
+		assert.Equal(t, []byte("v1"), kv.Value)
+		assert.Equal(t, "json", kv.Format)
 	})
 
 	t.Run("fails with invalid revision", func(t *testing.T) {
@@ -1287,7 +1280,7 @@ func TestStore_GetRevision(t *testing.T) {
 		store, err := New(Config{Path: filepath.Join(tmpDir, ".history")})
 		require.NoError(t, err)
 
-		_, _, err = store.GetRevision("key", "invalid-rev")
+		_, err = store.GetRevision("key", "invalid-rev")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to resolve revision")
 	})
@@ -1305,7 +1298,7 @@ func TestStore_GetRevision(t *testing.T) {
 		hash := head.Hash().String()
 
 		// key2 doesn't exist at this revision
-		_, _, err = store.GetRevision("key2", hash)
+		_, err = store.GetRevision("key2", hash)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "file not found")
 	})
@@ -1315,7 +1308,7 @@ func TestStore_GetRevision(t *testing.T) {
 		store, err := New(Config{Path: filepath.Join(tmpDir, ".history")})
 		require.NoError(t, err)
 
-		_, _, err = store.GetRevision("../etc/passwd", "abc123")
+		_, err = store.GetRevision("../etc/passwd", "abc123")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid key")
 	})
@@ -1350,9 +1343,9 @@ func TestStore_SecretsEncryption(t *testing.T) {
 		require.Len(t, history, 1)
 		assert.Equal(t, []byte("hunter2"), history[0].Value)
 
-		value, _, err := gs.GetRevision(secret, history[0].Hash)
+		kv, err := gs.GetRevision(secret, history[0].Hash)
 		require.NoError(t, err)
-		assert.Equal(t, []byte("hunter2"), value)
+		assert.Equal(t, []byte("hunter2"), kv.Value)
 
 		all, err := gs.ReadAll()
 		require.NoError(t, err)
@@ -1420,7 +1413,7 @@ func TestStore_SecretsEncryption(t *testing.T) {
 		require.ErrorContains(t, err, "no secrets key is configured")
 		_, err = plain.History(secret, 0)
 		require.ErrorContains(t, err, "no secrets key is configured")
-		_, _, err = plain.GetRevision(secret, head)
+		_, err = plain.GetRevision(secret, head)
 		require.ErrorContains(t, err, "no secrets key is configured")
 	})
 
@@ -1439,7 +1432,7 @@ func TestStore_SecretsEncryption(t *testing.T) {
 		require.ErrorContains(t, err, "failed to decrypt")
 		_, err = wrong.History(secret, 0)
 		require.ErrorContains(t, err, "failed to decrypt")
-		_, _, err = wrong.GetRevision(secret, head)
+		_, err = wrong.GetRevision(secret, head)
 		require.ErrorContains(t, err, "failed to decrypt")
 	})
 
@@ -1594,10 +1587,10 @@ func TestStore_FormatOnlyChange(t *testing.T) {
 		assert.Equal(t, "a: 1", string(history[0].Value))
 		assert.Equal(t, "text", history[1].Format)
 
-		value, format, err := st.GetRevision("app/cfg", history[0].Hash)
+		kv, err := st.GetRevision("app/cfg", history[0].Hash)
 		require.NoError(t, err)
-		assert.Equal(t, "a: 1", string(value))
-		assert.Equal(t, "yaml", format)
+		assert.Equal(t, "a: 1", string(kv.Value))
+		assert.Equal(t, "yaml", kv.Format)
 
 		all, err := st.ReadAll()
 		require.NoError(t, err)
@@ -1685,6 +1678,95 @@ func TestStore_OldMessageShape(t *testing.T) {
 	all, err := st.ReadAll()
 	require.NoError(t, err)
 	assert.Equal(t, map[string]KeyValue{"old": {Value: []byte("v1"), Format: "text"}}, all)
+}
+
+func TestStore_Notes(t *testing.T) {
+	author := DefaultAuthor()
+	newStore := func(t *testing.T) *Store {
+		t.Helper()
+		st, err := New(Config{Path: filepath.Join(t.TempDir(), ".history")})
+		require.NoError(t, err)
+		return st
+	}
+
+	t.Run("notes-only change is recorded and repeated notes are a no-op", func(t *testing.T) {
+		st := newStore(t)
+		require.NoError(t, st.Commit(CommitRequest{Key: "k", Value: []byte("v"), Operation: "create", Format: "json", Author: author}))
+		req := CommitRequest{Key: "k", Value: []byte("v"), Operation: "update", Format: "json", Notes: "why\nformat: yaml", Author: author}
+		require.NoError(t, st.Commit(req))
+		head, err := st.Head()
+		require.NoError(t, err)
+		require.NoError(t, st.Commit(req))
+		head2, err := st.Head()
+		require.NoError(t, err)
+		assert.Equal(t, head, head2)
+
+		history, err := st.History("k", 0)
+		require.NoError(t, err)
+		require.Len(t, history, 2)
+		assert.Equal(t, "why\nformat: yaml", history[0].Notes)
+		assert.Equal(t, "json", history[0].Format)
+		assert.Empty(t, history[1].Notes)
+
+		req.Notes = ""
+		require.NoError(t, st.Commit(req))
+		history, err = st.History("k", 0)
+		require.NoError(t, err)
+		require.Len(t, history, 3)
+		assert.Empty(t, history[0].Notes)
+	})
+
+	t.Run("revision metadata comes from the requested key", func(t *testing.T) {
+		// pins a revision of one key reporting the format and notes of another key's commit
+		st := newStore(t)
+		require.NoError(t, st.Commit(CommitRequest{Key: "a", Value: []byte("1"), Operation: "set", Format: "json", Notes: "note a",
+			Author: author}))
+		require.NoError(t, st.Commit(CommitRequest{Key: "b", Value: []byte("2"), Operation: "set", Format: "yaml", Notes: "note b",
+			Author: author}))
+		head, err := st.Head()
+		require.NoError(t, err)
+
+		kv, err := st.GetRevision("a", head)
+		require.NoError(t, err)
+		assert.Equal(t, KeyValue{Value: []byte("1"), Format: "json", Notes: "note a"}, kv)
+	})
+
+	t.Run("revision before a later notes change keeps the old note", func(t *testing.T) {
+		st := newStore(t)
+		require.NoError(t, st.Commit(CommitRequest{Key: "a", Value: []byte("1"), Operation: "set", Notes: "old", Author: author}))
+		first, err := st.Head()
+		require.NoError(t, err)
+		require.NoError(t, st.Commit(CommitRequest{Key: "a", Value: []byte("1"), Operation: "set", Notes: "new", Author: author}))
+
+		kv, err := st.GetRevision("a", first)
+		require.NoError(t, err)
+		assert.Equal(t, "old", kv.Notes)
+	})
+
+	t.Run("read all and sync carry notes", func(t *testing.T) {
+		st := newStore(t)
+		require.NoError(t, st.Commit(CommitRequest{Key: "a", Value: []byte("1"), Operation: "set", Notes: "keep", Author: author}))
+		require.NoError(t, st.Commit(CommitRequest{Key: "b", Value: []byte("2"), Operation: "set", Notes: "old", Author: author}))
+
+		all, err := st.ReadAll()
+		require.NoError(t, err)
+		assert.Equal(t, map[string]KeyValue{
+			"a": {Value: []byte("1"), Format: "text", Notes: "keep"},
+			"b": {Value: []byte("2"), Format: "text", Notes: "old"},
+		}, all)
+
+		want := map[string]KeyValue{
+			"a": {Value: []byte("1"), Format: "text", Notes: "keep"},
+			"b": {Value: []byte("2"), Format: "text", Notes: "new"},
+		}
+		res, err := st.Sync(want)
+		require.NoError(t, err)
+		assert.Equal(t, SyncResult{Updated: 1}, res)
+
+		all, err = st.ReadAll()
+		require.NoError(t, err)
+		assert.Equal(t, want, all)
+	})
 }
 
 func TestStore_ReadAllFormatForUncleanKey(t *testing.T) {

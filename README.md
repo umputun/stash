@@ -38,6 +38,7 @@ Web UI available at http://localhost:8080
 - SQLite or PostgreSQL storage (auto-detected from URL)
 - Hierarchical keys with slashes (e.g., `app/config/database`)
 - Binary-safe values
+- Free-text notes per key, editable in the web UI and through the API, kept in git history
 - Light/dark theme with system preference detection
 - Syntax highlighting for values (json, yaml, xml, toml, ini, shell)
 - Optional authentication with username/password login and API tokens
@@ -399,7 +400,7 @@ Directory structure example:
 
 Values under [secrets paths](#secrets-vault) are written to the repository encrypted with the same master key as the database, marked with a `$ENC$` prefix. History views, revisions and `restore` decrypt them with `--secrets.key`; without the key, or with the wrong one, they fail rather than return ciphertext.
 
-Each commit message carries a `key:` line, and the history of a key is built from those lines. A change of format alone, with the same value, is recorded as a commit of its own. Commits made by hand without a `key:` line do not appear in any key's history.
+Each commit message carries a `key:` line, and the history of a key is built from those lines. A key's [notes](#key-notes) are stored at the end of the commit message, after a `notes:` line, never in the `.val` file. A change of format or notes alone, with the same value, is recorded as a commit of its own. Commits made by hand without a `key:` line do not appear in any key's history.
 
 Git refuses keys containing control characters or `..`, and keys with an empty, `.` or `.git` directory part (`.git` is matched regardless of case), such as `a//b`, `a/./b` or `.git/x`. A final name such as `.git` stays valid, because the stored file gains the `.val` suffix. Refused keys stay in the database only, and their history view returns an invalid-key error.
 
@@ -443,7 +444,7 @@ Pushes run at startup, after commits, and every minute while a push is pending. 
 Several instances may share the database and the branch, and all of them may write at the same time, for example behind one load balancer. Each instance fetches the remote before its startup sync and before each commit, and when another instance pushed first, it replays its own commits on top and pushes again. Replay expects the commits stash makes, one key each; a local commit without stash's `key:` line is not replayed. These limits remain:
 
 - a PUT and a DELETE of the same key arriving at two instances at the same moment can report the PUT as done while the key stays deleted;
-- a change not yet pushed is replayed on top of commits other instances pushed after it was made. When both changed the same key, git can end with the older value while the database holds the newer one, until the next write of that key or the next startup sync;
+- a change not yet pushed is replayed on top of commits other instances pushed after it was made. When both changed the same key, git can end with the older value while the database holds the newer one, until the next write of that key or the next startup sync. A notes-only change counts as a change of the key here: it records the value the key had when the notes were set;
 - the startup sync is itself a write. It reads the database before committing, so an instance started while others write can commit a value that is already outdated, with the same effect;
 - history and revisions are read from the instance's own copy without fetching. An instance that has not written recently can show history without the latest commits made through other instances, and a replayed commit gets a new revision id;
 - against an empty remote, one instance starts alone and makes its first push before any other instance starts. Each copy cloned from an empty remote creates its own first commit, so two instances started together have no shared history to replay onto;
@@ -474,7 +475,7 @@ The restore command:
 2. Pulls from remote if configured
 3. Checks out the specified revision
 4. Clears all keys from the database
-5. Restores all keys from the committed state of that revision
+5. Restores all keys, with their format and notes, from the committed state of that revision
 
 ## Secrets Vault
 
@@ -592,6 +593,7 @@ The web UI detects ZK-encrypted values by the `$ZK$` prefix and:
 - Shows a green shield icon next to encrypted keys
 - Displays "Zero-Knowledge Encrypted" badge in the view modal
 - Hides the Edit button (server cannot decrypt to show editable content)
+- Offers an Edit Notes button instead, which changes the key's notes and leaves the encrypted value as it is
 
 ### vs Secrets Vault
 
@@ -784,12 +786,27 @@ Returns JSON array of historical revisions (requires git versioning enabled). Re
     "author": "admin",
     "operation": "set",
     "format": "json",
+    "notes": "rotated monthly",
     "value": "eyJrZXkiOiAidmFsdWUifQ=="
   }
 ]
 ```
 
-The `value` field contains base64-encoded content for each revision.
+The `value` field contains base64-encoded content for each revision, and `notes` the key's notes at that revision.
+
+### Key notes
+
+Each key can carry free-text notes, shown in the web UI next to the value. Notes are plain text: they are never encrypted, not even for secrets or zero-knowledge keys. With [git versioning](#git-versioning) enabled, each committed revision keeps the notes the key had at that point.
+
+```bash
+# set or replace the notes of an existing key (an empty body clears them)
+curl -X PUT -d 'rotated monthly by the platform team' http://localhost:8080/notes/app/config
+
+# read them back as text/plain
+curl http://localhost:8080/notes/app/config
+```
+
+`PUT /notes/{key}` never creates a key and returns 404 for a missing one. Notes follow the key's permissions: reading needs read access, setting needs write access. Notes must be UTF-8 text without NUL characters, otherwise `PUT` returns 400. Notes of a key under a secrets path are plaintext too, but reading or setting them still requires `--secrets.key`, like any other access to that key. With git enabled, a notes change is a commit of its own, and restoring a revision brings back the notes it had. `PUT /kv/{key}` leaves the notes unchanged, and `GET /kv/` does not list them.
 
 ### Subscribe to key changes (SSE)
 
@@ -839,6 +856,7 @@ Access the web interface at `http://localhost:8080/`. Features:
 - Clickable sortable table columns (Key, Size, Updated, Created) with ascending/descending order, plus sort controls in card view
 - Search keys by name and filter by All / Keys / Secrets, with search, sort, filter, and page kept in the URL
 - View, create, and edit keys in a slide-over drawer, with delete confirmation
+- Notes per key, shown under the value and marked with an icon in the key list
 - Syntax highlighting for json, yaml, xml, toml, ini, hcl, shell formats (selectable via dropdown)
 - Format validation for json, yaml, xml, toml, ini, hcl (with option to submit anyway if invalid)
 - Binary value display (base64 encoded)

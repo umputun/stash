@@ -51,9 +51,10 @@ func StaticFS() (fs.FS, error) {
 // KVStore defines the interface for key-value storage operations.
 type KVStore interface {
 	GetWithFormat(ctx context.Context, key string) ([]byte, string, error)
-	GetInfo(ctx context.Context, key string) (store.KeyInfo, error)
-	Set(ctx context.Context, key string, value []byte, format string) (created bool, err error)
-	SetWithVersion(ctx context.Context, key string, value []byte, format string, expectedVersion time.Time) error
+	GetEntry(ctx context.Context, key string) (store.Entry, error)
+	Set(ctx context.Context, key string, w store.Write) (created bool, notes string, err error)
+	SetWithVersion(ctx context.Context, key string, w store.Write, expectedVersion time.Time) (notes string, err error)
+	SetNotes(ctx context.Context, key, notes string, expectedVersion time.Time) (store.Entry, error)
 	Delete(ctx context.Context, key string) error
 	List(ctx context.Context, filter enum.SecretsFilter) ([]store.KeyInfo, error)
 	SecretsEnabled() bool
@@ -85,7 +86,7 @@ type AuthProvider interface {
 type GitService interface {
 	Record(write func() (git.CommitRequest, error)) error
 	History(key string, limit int) ([]git.HistoryEntry, error)
-	GetRevision(key string, rev string) ([]byte, string, error)
+	GetRevision(key string, rev string) (git.KeyValue, error)
 }
 
 // AuditLogger defines the interface for audit log storage.
@@ -150,6 +151,8 @@ func (h *Handler) Register(r *routegroup.Bundle) {
 	r.HandleFunc("POST /web/keys/restore/{key...}", h.handleKeyRestore)
 	r.HandleFunc("POST /web/keys", h.handleKeyCreate)
 	r.HandleFunc("PUT /web/keys/{key...}", h.handleKeyUpdate)
+	r.HandleFunc("GET /web/notes/{key...}", h.handleNotesEdit)
+	r.HandleFunc("PUT /web/notes/{key...}", h.handleNotesUpdate)
 	r.HandleFunc("DELETE /web/keys/{key...}", h.handleKeyDelete)
 	r.HandleFunc("POST /web/theme", h.handleThemeToggle)
 	r.HandleFunc("POST /web/view-mode", h.handleViewModeToggle)
@@ -306,7 +309,7 @@ func parseTemplates() (*template.Template, error) {
 	}
 
 	// parse partials
-	partials := []string{"keys-table", "form", "view", "history", "revision", "error", "audit-table"}
+	partials := []string{"keys-table", "form", "notes-form", "view", "history", "revision", "error", "audit-table"}
 	for _, name := range partials {
 		content, readErr := templatesFS.ReadFile("templates/partials/" + name + ".html")
 		if readErr != nil {
@@ -333,6 +336,7 @@ type conflictData struct {
 	Conflict        bool   // true when a conflict was detected on save
 	ServerValue     string // current server value (shown during conflict)
 	ServerFormat    string // current server format (shown during conflict)
+	ServerNotes     string // current server notes (shown during conflict to readers only)
 	ServerUpdatedAt int64  // server's updated_at timestamp (for retry after conflict)
 }
 
@@ -370,6 +374,8 @@ type templateData struct {
 	IsBinary       bool
 	IsNew          bool
 	ZKEncrypted    bool // true if value is ZK-encrypted (client-side encryption)
+	Notes          string
+	NotesField     bool // form shows the notes field; a form without it keeps the stored notes
 
 	// display settings
 	Theme    enum.Theme

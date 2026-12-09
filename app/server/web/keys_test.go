@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -80,11 +81,11 @@ func TestHandler_HandleKeyNew_PermissionDenied(t *testing.T) {
 
 func TestHandler_HandleKeyView(t *testing.T) {
 	st := &mocks.KVStoreMock{
-		GetWithFormatFunc: func(_ context.Context, key string) ([]byte, string, error) {
+		GetEntryFunc: func(_ context.Context, key string) (store.Entry, error) {
 			if key == "testkey" {
-				return []byte("testvalue"), "text", nil
+				return store.Entry{Value: []byte("testvalue"), Format: "text"}, nil
 			}
-			return nil, "", store.ErrNotFound
+			return store.Entry{}, store.ErrNotFound
 		},
 		ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		SecretsEnabledFunc: func() bool { return false },
@@ -131,14 +132,11 @@ func TestHandler_HandleKeyView_PermissionDenied(t *testing.T) {
 
 func TestHandler_HandleKeyEdit(t *testing.T) {
 	st := &mocks.KVStoreMock{
-		GetWithFormatFunc: func(_ context.Context, key string) ([]byte, string, error) {
+		GetEntryFunc: func(_ context.Context, key string) (store.Entry, error) {
 			if key == "editkey" {
-				return []byte("editvalue"), "text", nil
+				return store.Entry{Value: []byte("editvalue"), Format: "text", UpdatedAt: time.Now()}, nil
 			}
-			return nil, "", store.ErrNotFound
-		},
-		GetInfoFunc: func(_ context.Context, key string) (store.KeyInfo, error) {
-			return store.KeyInfo{Key: key, UpdatedAt: time.Now()}, nil
+			return store.Entry{}, store.ErrNotFound
 		},
 		ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		SecretsEnabledFunc: func() bool { return false },
@@ -170,8 +168,10 @@ func TestHandler_HandleKeyEdit(t *testing.T) {
 
 	t.Run("permission denied", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			GetWithFormatFunc: func(context.Context, string) ([]byte, string, error) { return []byte("val"), "text", nil },
-			ListFunc:          func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
+			GetEntryFunc: func(context.Context, string) (store.Entry, error) {
+				return store.Entry{Value: []byte("val"), Format: "text"}, nil
+			},
+			ListFunc: func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		auth := &mocks.AuthProviderMock{
 			CheckUserPermissionFunc: func(username, key string, write bool) bool { return false },
@@ -188,8 +188,8 @@ func TestHandler_HandleKeyEdit(t *testing.T) {
 
 	t.Run("store error", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			GetWithFormatFunc: func(context.Context, string) ([]byte, string, error) { return nil, "", errors.New("db error") },
-			ListFunc:          func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
+			GetEntryFunc: func(context.Context, string) (store.Entry, error) { return store.Entry{}, errors.New("db error") },
+			ListFunc:     func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		auth := &mocks.AuthProviderMock{
 			CheckUserPermissionFunc: func(username, key string, write bool) bool { return true },
@@ -206,8 +206,8 @@ func TestHandler_HandleKeyEdit(t *testing.T) {
 
 	t.Run("ZK-encrypted key blocks edit", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			GetWithFormatFunc: func(_ context.Context, key string) ([]byte, string, error) {
-				return []byte("$ZK$dGVzdA=="), "text", nil // ZK-encrypted value
+			GetEntryFunc: func(_ context.Context, key string) (store.Entry, error) {
+				return store.Entry{Value: []byte("$ZK$dGVzdA=="), Format: "text"}, nil // ZK-encrypted value
 			},
 			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			SecretsEnabledFunc: func() bool { return false },
@@ -230,8 +230,8 @@ func TestHandler_HandleKeyEdit(t *testing.T) {
 
 func TestHandler_HandleKeyView_ZKEncrypted(t *testing.T) {
 	st := &mocks.KVStoreMock{
-		GetWithFormatFunc: func(_ context.Context, key string) ([]byte, string, error) {
-			return []byte("$ZK$dGVzdA=="), "text", nil // ZK-encrypted value
+		GetEntryFunc: func(_ context.Context, key string) (store.Entry, error) {
+			return store.Entry{Value: []byte("$ZK$dGVzdA=="), Format: "text"}, nil // ZK-encrypted value
 		},
 		ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		SecretsEnabledFunc: func() bool { return false },
@@ -254,7 +254,7 @@ func TestHandler_HandleKeyView_ZKEncrypted(t *testing.T) {
 func TestHandler_HandleKeyCreate(t *testing.T) {
 	st := &mocks.KVStoreMock{
 		GetWithFormatFunc:  func(context.Context, string) ([]byte, string, error) { return nil, "", store.ErrNotFound },
-		SetFunc:            func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+		SetFunc:            func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 		ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		SecretsEnabledFunc: func() bool { return false },
 	}
@@ -277,13 +277,13 @@ func TestHandler_HandleKeyCreate(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 	require.Len(t, st.SetCalls(), 1)
 	assert.Equal(t, "newkey", st.SetCalls()[0].Key)
-	assert.Equal(t, "newvalue", string(st.SetCalls()[0].Value))
+	assert.Equal(t, "newvalue", string(st.SetCalls()[0].W.Value))
 }
 
 func TestHandler_HandleKeyCreate_Errors(t *testing.T) {
 	t.Run("empty key", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc:  func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 			ListFunc: func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		h := newTestHandlerWithStore(t, st)
@@ -301,8 +301,10 @@ func TestHandler_HandleKeyCreate_Errors(t *testing.T) {
 	t.Run("store error", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
 			GetWithFormatFunc: func(context.Context, string) ([]byte, string, error) { return nil, "", store.ErrNotFound },
-			SetFunc:           func(context.Context, string, []byte, string) (bool, error) { return false, errors.New("db error") },
-			ListFunc:          func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
+				return false, "", errors.New("db error")
+			},
+			ListFunc: func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		auth := &mocks.AuthProviderMock{
 			CheckUserPermissionFunc: func(username, key string, write bool) bool { return true },
@@ -321,7 +323,7 @@ func TestHandler_HandleKeyCreate_Errors(t *testing.T) {
 	t.Run("duplicate key", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
 			GetWithFormatFunc: func(context.Context, string) ([]byte, string, error) { return []byte("existing"), "text", nil },
-			SetFunc:           func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc:           func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 			ListFunc:          func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		auth := &mocks.AuthProviderMock{
@@ -445,7 +447,7 @@ func TestHandler_HandleKeyCreate_Errors(t *testing.T) {
 func TestHandler_HandleKeyUpdate(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetWithVersionFunc: func(context.Context, string, []byte, string, time.Time) error { return nil },
+			SetWithVersionFunc: func(context.Context, string, store.Write, time.Time) (string, error) { return "", nil },
 			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			SecretsEnabledFunc: func() bool { return false },
 		}
@@ -466,7 +468,7 @@ func TestHandler_HandleKeyUpdate(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code)
 		require.Len(t, st.SetWithVersionCalls(), 1)
 		assert.Equal(t, "updatekey", st.SetWithVersionCalls()[0].Key)
-		assert.Equal(t, "updated", string(st.SetWithVersionCalls()[0].Value))
+		assert.Equal(t, "updated", string(st.SetWithVersionCalls()[0].W.Value))
 	})
 
 	t.Run("permission denied", func(t *testing.T) {
@@ -496,8 +498,8 @@ func TestHandler_HandleKeyUpdate(t *testing.T) {
 
 	t.Run("store error", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetWithVersionFunc: func(context.Context, string, []byte, string, time.Time) error {
-				return errors.New("db error")
+			SetWithVersionFunc: func(context.Context, string, store.Write, time.Time) (string, error) {
+				return "", errors.New("db error")
 			},
 			ListFunc: func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
@@ -660,8 +662,8 @@ func TestHandler_WritesRecordInGit(t *testing.T) {
 			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			SecretsEnabledFunc: func() bool { return false },
 			GetWithFormatFunc:  func(context.Context, string) ([]byte, string, error) { return nil, "", store.ErrNotFound },
-			SetFunc:            func(context.Context, string, []byte, string) (bool, error) { return true, dbErr },
-			SetWithVersionFunc: func(context.Context, string, []byte, string, time.Time) error { return dbErr },
+			SetFunc:            func(context.Context, string, store.Write) (bool, string, error) { return true, "", dbErr },
+			SetWithVersionFunc: func(context.Context, string, store.Write, time.Time) (string, error) { return "", dbErr },
 			DeleteFunc:         func(context.Context, string) error { return dbErr },
 		}
 	}
@@ -698,7 +700,9 @@ func TestHandler_WritesRecordInGit(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			gitSvc, reqs := recordingGit()
-			gitSvc.GetRevisionFunc = func(key, rev string) ([]byte, string, error) { return []byte("v"), "text", nil }
+			gitSvc.GetRevisionFunc = func(key, rev string) (git.KeyValue, error) {
+				return git.KeyValue{Value: []byte("v"), Format: "text"}, nil
+			}
 			h, err := New(Deps{Store: newStore(nil), Auth: auth, Validator: defaultValidatorMock(), Git: gitSvc}, Config{})
 			require.NoError(t, err)
 
@@ -712,7 +716,9 @@ func TestHandler_WritesRecordInGit(t *testing.T) {
 
 		t.Run(tc.name+" db error records nothing", func(t *testing.T) {
 			gitSvc, reqs := recordingGit()
-			gitSvc.GetRevisionFunc = func(key, rev string) ([]byte, string, error) { return []byte("v"), "text", nil }
+			gitSvc.GetRevisionFunc = func(key, rev string) (git.KeyValue, error) {
+				return git.KeyValue{Value: []byte("v"), Format: "text"}, nil
+			}
 			h, err := New(Deps{Store: newStore(errors.New("db error")), Auth: auth, Validator: defaultValidatorMock(), Git: gitSvc}, Config{})
 			require.NoError(t, err)
 
@@ -726,8 +732,8 @@ func TestHandler_WritesRecordInGit(t *testing.T) {
 	t.Run("update conflict still renders conflict form", func(t *testing.T) {
 		gitSvc, reqs := recordingGit()
 		st := newStore(nil)
-		st.SetWithVersionFunc = func(context.Context, string, []byte, string, time.Time) error {
-			return &store.ConflictError{Info: store.ConflictInfo{CurrentValue: []byte("server value"), CurrentFormat: "text"}}
+		st.SetWithVersionFunc = func(context.Context, string, store.Write, time.Time) (string, error) {
+			return "", &store.ConflictError{Info: store.ConflictInfo{CurrentValue: []byte("server value"), CurrentFormat: "text"}}
 		}
 		h, err := New(Deps{Store: st, Auth: auth, Validator: defaultValidatorMock(), Git: gitSvc}, Config{})
 		require.NoError(t, err)
@@ -748,9 +754,9 @@ func TestHandler_HandleKeyUpdate_ConflictDetection(t *testing.T) {
 
 	t.Run("conflict detected when version mismatch", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetWithVersionFunc: func(_ context.Context, _ string, _ []byte, _ string, expectedVersion time.Time) error {
+			SetWithVersionFunc: func(_ context.Context, _ string, _ store.Write, expectedVersion time.Time) (string, error) {
 				// return ConflictError with server's current state
-				return &store.ConflictError{
+				return "", &store.ConflictError{
 					Info: store.ConflictInfo{
 						CurrentValue:     []byte("server value"),
 						CurrentFormat:    "text",
@@ -787,8 +793,8 @@ func TestHandler_HandleKeyUpdate_ConflictDetection(t *testing.T) {
 
 	t.Run("force_overwrite bypasses conflict check", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetWithVersionFunc: func(context.Context, string, []byte, string, time.Time) error {
-				return nil // success
+			SetWithVersionFunc: func(context.Context, string, store.Write, time.Time) (string, error) {
+				return "", nil // success
 			},
 			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			SecretsEnabledFunc: func() bool { return false },
@@ -901,7 +907,7 @@ func TestHandler_HandleKeyRevision(t *testing.T) {
 
 	t.Run("returns 400 when rev missing", func(t *testing.T) {
 		gitSvc := &mocks.GitServiceMock{
-			GetRevisionFunc: func(key, rev string) ([]byte, string, error) { return nil, "", nil },
+			GetRevisionFunc: func(key, rev string) (git.KeyValue, error) { return git.KeyValue{}, nil },
 		}
 		h := newTestHandlerWithGit(t, gitSvc)
 		req := httptest.NewRequest(http.MethodGet, "/web/keys/revision/test-key", http.NoBody)
@@ -913,8 +919,8 @@ func TestHandler_HandleKeyRevision(t *testing.T) {
 
 	t.Run("returns revision when found", func(t *testing.T) {
 		gitSvc := &mocks.GitServiceMock{
-			GetRevisionFunc: func(key, rev string) ([]byte, string, error) {
-				return []byte(`{"test": "value"}`), "json", nil
+			GetRevisionFunc: func(key, rev string) (git.KeyValue, error) {
+				return git.KeyValue{Value: []byte(`{"test": "value"}`), Format: "json"}, nil
 			},
 		}
 		h := newTestHandlerWithGit(t, gitSvc)
@@ -940,7 +946,7 @@ func TestHandler_HandleKeyRestore(t *testing.T) {
 
 	t.Run("returns 400 when rev missing", func(t *testing.T) {
 		gitSvc := &mocks.GitServiceMock{
-			GetRevisionFunc: func(key, rev string) ([]byte, string, error) { return nil, "", nil },
+			GetRevisionFunc: func(key, rev string) (git.KeyValue, error) { return git.KeyValue{}, nil },
 			RecordFunc:      recordThrough,
 		}
 		h := newTestHandlerWithGit(t, gitSvc)
@@ -953,13 +959,15 @@ func TestHandler_HandleKeyRestore(t *testing.T) {
 
 	t.Run("returns 403 when user lacks write permission", func(t *testing.T) {
 		gitSvc := &mocks.GitServiceMock{
-			GetRevisionFunc: func(key, rev string) ([]byte, string, error) { return []byte("value"), "text", nil },
-			RecordFunc:      recordThrough,
+			GetRevisionFunc: func(key, rev string) (git.KeyValue, error) {
+				return git.KeyValue{Value: []byte("value"), Format: "text"}, nil
+			},
+			RecordFunc: recordThrough,
 		}
 		st := &mocks.KVStoreMock{
 			ListFunc:          func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			GetWithFormatFunc: func(_ context.Context, key string) ([]byte, string, error) { return []byte("value"), "text", nil },
-			SetFunc:           func(_ context.Context, key string, value []byte, format string) (bool, error) { return true, nil },
+			SetFunc:           func(_ context.Context, key string, _ store.Write) (bool, string, error) { return true, "", nil },
 		}
 		auth := &mocks.AuthProviderMock{
 			EnabledFunc:             func() bool { return true },
@@ -981,14 +989,16 @@ func TestHandler_HandleKeyRestore(t *testing.T) {
 
 	t.Run("returns 500 when store set fails", func(t *testing.T) {
 		gitSvc := &mocks.GitServiceMock{
-			GetRevisionFunc: func(key, rev string) ([]byte, string, error) { return []byte("value"), "text", nil },
-			RecordFunc:      recordThrough,
+			GetRevisionFunc: func(key, rev string) (git.KeyValue, error) {
+				return git.KeyValue{Value: []byte("value"), Format: "text"}, nil
+			},
+			RecordFunc: recordThrough,
 		}
 		st := &mocks.KVStoreMock{
 			ListFunc:          func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			GetWithFormatFunc: func(_ context.Context, key string) ([]byte, string, error) { return []byte("value"), "text", nil },
-			SetFunc: func(_ context.Context, key string, value []byte, format string) (bool, error) {
-				return false, errors.New("db error")
+			SetFunc: func(_ context.Context, key string, _ store.Write) (bool, string, error) {
+				return false, "", errors.New("db error")
 			},
 		}
 		auth := &mocks.AuthProviderMock{
@@ -1011,7 +1021,7 @@ func TestHandler_HandleKeyRestore(t *testing.T) {
 
 	t.Run("returns 404 when revision not found", func(t *testing.T) {
 		gitSvc := &mocks.GitServiceMock{
-			GetRevisionFunc: func(key, rev string) ([]byte, string, error) { return nil, "", errors.New("not found") },
+			GetRevisionFunc: func(key, rev string) (git.KeyValue, error) { return git.KeyValue{}, errors.New("not found") },
 			RecordFunc:      recordThrough,
 		}
 		h := newTestHandlerWithGit(t, gitSvc)
@@ -1031,8 +1041,8 @@ func TestHandler_SecretsNotConfigured(t *testing.T) {
 
 	t.Run("handleKeyView", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			GetWithFormatFunc: func(context.Context, string) ([]byte, string, error) {
-				return nil, "", store.ErrSecretsNotConfigured
+			GetEntryFunc: func(context.Context, string) (store.Entry, error) {
+				return store.Entry{}, store.ErrSecretsNotConfigured
 			},
 			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			SecretsEnabledFunc: func() bool { return false },
@@ -1051,10 +1061,9 @@ func TestHandler_SecretsNotConfigured(t *testing.T) {
 
 	t.Run("handleKeyEdit", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			GetWithFormatFunc: func(context.Context, string) ([]byte, string, error) {
-				return nil, "", store.ErrSecretsNotConfigured
+			GetEntryFunc: func(context.Context, string) (store.Entry, error) {
+				return store.Entry{}, store.ErrSecretsNotConfigured
 			},
-			GetInfoFunc:        func(context.Context, string) (store.KeyInfo, error) { return store.KeyInfo{}, nil },
 			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			SecretsEnabledFunc: func() bool { return false },
 		}
@@ -1073,8 +1082,8 @@ func TestHandler_SecretsNotConfigured(t *testing.T) {
 	t.Run("handleKeyCreate", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
 			GetWithFormatFunc: func(context.Context, string) ([]byte, string, error) { return nil, "", store.ErrNotFound },
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) {
-				return false, store.ErrSecretsNotConfigured
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
+				return false, "", store.ErrSecretsNotConfigured
 			},
 			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			SecretsEnabledFunc: func() bool { return false },
@@ -1097,8 +1106,8 @@ func TestHandler_SecretsNotConfigured(t *testing.T) {
 
 	t.Run("handleKeyUpdate", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetWithVersionFunc: func(context.Context, string, []byte, string, time.Time) error {
-				return store.ErrSecretsNotConfigured
+			SetWithVersionFunc: func(context.Context, string, store.Write, time.Time) (string, error) {
+				return "", store.ErrSecretsNotConfigured
 			},
 			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			SecretsEnabledFunc: func() bool { return false },
@@ -1119,12 +1128,14 @@ func TestHandler_SecretsNotConfigured(t *testing.T) {
 
 	t.Run("handleKeyRestore", func(t *testing.T) {
 		gitSvc := &mocks.GitServiceMock{
-			GetRevisionFunc: func(key, rev string) ([]byte, string, error) { return []byte("value"), "text", nil },
-			RecordFunc:      recordThrough,
+			GetRevisionFunc: func(key, rev string) (git.KeyValue, error) {
+				return git.KeyValue{Value: []byte("value"), Format: "text"}, nil
+			},
+			RecordFunc: recordThrough,
 		}
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) {
-				return false, store.ErrSecretsNotConfigured
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
+				return false, "", store.ErrSecretsNotConfigured
 			},
 			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 			SecretsEnabledFunc: func() bool { return false },
@@ -1179,8 +1190,14 @@ func TestHandler_AuditLogging(t *testing.T) {
 			}
 			return nil, "", store.ErrNotFound
 		},
-		SetFunc:            func(_ context.Context, key string, value []byte, format string) (bool, error) { return true, nil },
-		SetWithVersionFunc: func(_ context.Context, key string, value []byte, format string, _ time.Time) error { return nil },
+		GetEntryFunc: func(_ context.Context, key string) (store.Entry, error) {
+			if key == "existing" {
+				return store.Entry{Value: []byte("value"), Format: "text"}, nil
+			}
+			return store.Entry{}, store.ErrNotFound
+		},
+		SetFunc:            func(_ context.Context, key string, _ store.Write) (bool, string, error) { return true, "", nil },
+		SetWithVersionFunc: func(_ context.Context, key string, _ store.Write, _ time.Time) (string, error) { return "", nil },
 		DeleteFunc:         func(_ context.Context, key string) error { return nil },
 	}
 	auth := &mocks.AuthProviderMock{
@@ -1376,5 +1393,365 @@ func TestHandler_ListStateQueryAndCanonicalURL(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Equal(t, "#modal-content", rec.Header().Get("HX-Retarget"))
 		assert.Empty(t, rec.Header().Get("HX-Replace-Url"))
+	})
+}
+
+func TestHandler_Notes(t *testing.T) {
+	version := time.Unix(0, 1700000000000000000).UTC()
+	newStore := func() *mocks.KVStoreMock {
+		return &mocks.KVStoreMock{
+			ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
+			SecretsEnabledFunc: func() bool { return false },
+			GetWithFormatFunc:  func(context.Context, string) ([]byte, string, error) { return nil, "", store.ErrNotFound },
+			GetEntryFunc: func(context.Context, string) (store.Entry, error) {
+				return store.Entry{Value: []byte("v"), Format: "text", Notes: "stored note", UpdatedAt: version}, nil
+			},
+			SetFunc:            func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
+			SetWithVersionFunc: func(context.Context, string, store.Write, time.Time) (string, error) { return "kept note", nil },
+			SetNotesFunc: func(_ context.Context, _, notes string, _ time.Time) (store.Entry, error) {
+				return store.Entry{Value: []byte("$ZK$dGVzdA=="), Format: "json", Notes: notes, UpdatedAt: version}, nil
+			},
+		}
+	}
+	readWrite := func(string, string, bool) bool { return true }
+	writeOnly := func(_, _ string, write bool) bool { return write }
+	newHandler := func(t *testing.T, st *mocks.KVStoreMock, perm func(string, string, bool) bool) (*Handler, *[]git.CommitRequest) {
+		t.Helper()
+		gitSvc, reqs := recordingGit()
+		gitSvc.GetRevisionFunc = func(key, rev string) (git.KeyValue, error) {
+			return git.KeyValue{Value: []byte("old"), Format: "text", Notes: "revision note"}, nil
+		}
+		gitSvc.HistoryFunc = func(key string, limit int) ([]git.HistoryEntry, error) {
+			return []git.HistoryEntry{{Hash: "abc1234567", Operation: "set", Format: "text", Notes: "history note"}}, nil
+		}
+		auth := &mocks.AuthProviderMock{
+			EnabledFunc:             func() bool { return false },
+			GetSessionUserFunc:      func(context.Context, string) (string, bool) { return "", false },
+			FilterUserKeysFunc:      func(_ string, keys []string) []string { return keys },
+			CheckUserPermissionFunc: perm,
+			UserCanWriteFunc:        func(string) bool { return true },
+		}
+		h, err := New(Deps{Store: st, Auth: auth, Validator: defaultValidatorMock(), Git: gitSvc}, Config{})
+		require.NoError(t, err)
+		return h, reqs
+	}
+	request := func(method, target, key string, values url.Values) *http.Request {
+		var body io.Reader = http.NoBody
+		if values != nil {
+			body = strings.NewReader(values.Encode())
+		}
+		req := httptest.NewRequest(method, target, body)
+		if values != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		if key != "" {
+			req.SetPathValue("key", key)
+		}
+		return req
+	}
+
+	t.Run("view shows notes", func(t *testing.T) {
+		h, _ := newHandler(t, newStore(), readWrite)
+		rec := httptest.NewRecorder()
+		h.handleKeyView(rec, request(http.MethodGet, "/web/keys/view/k1", "k1", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "stored note")
+		assert.NotContains(t, rec.Body.String(), "edit-notes-btn")
+	})
+
+	t.Run("view of zk key offers notes edit", func(t *testing.T) {
+		st := newStore()
+		st.GetEntryFunc = func(context.Context, string) (store.Entry, error) {
+			return store.Entry{Value: []byte("$ZK$dGVzdA=="), Format: "text", UpdatedAt: version}, nil
+		}
+		h, _ := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		h.handleKeyView(rec, request(http.MethodGet, "/web/keys/view/k1", "k1", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), `id="edit-notes-btn"`)
+		assert.Contains(t, rec.Body.String(), "/web/notes/k1")
+	})
+
+	t.Run("edit shows notes field to reader", func(t *testing.T) {
+		h, _ := newHandler(t, newStore(), readWrite)
+		rec := httptest.NewRecorder()
+		h.handleKeyEdit(rec, request(http.MethodGet, "/web/keys/edit/k1", "k1", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), `name="notes"`)
+		assert.Contains(t, rec.Body.String(), "stored note")
+		assert.Contains(t, rec.Body.String(), strconv.FormatInt(version.UnixNano(), 10))
+	})
+
+	t.Run("edit hides notes from write-only user", func(t *testing.T) {
+		h, _ := newHandler(t, newStore(), writeOnly)
+		rec := httptest.NewRecorder()
+		h.handleKeyEdit(rec, request(http.MethodGet, "/web/keys/edit/k1", "k1", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.NotContains(t, rec.Body.String(), `name="notes"`)
+		assert.NotContains(t, rec.Body.String(), "stored note")
+	})
+
+	t.Run("create stores and commits notes", func(t *testing.T) {
+		st := newStore()
+		h, reqs := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		values := url.Values{"key": {"k1"}, "value": {"v"}, "format": {"text"}, "notes": {"new note"}}
+		h.handleKeyCreate(rec, request(http.MethodPost, "/web/keys", "", values))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetCalls(), 1)
+		require.NotNil(t, st.SetCalls()[0].W.Notes)
+		assert.Equal(t, "new note", *st.SetCalls()[0].W.Notes)
+		require.Len(t, *reqs, 1)
+		assert.Equal(t, "new note", (*reqs)[0].Notes)
+	})
+
+	t.Run("invalid notes re-render the form", func(t *testing.T) {
+		st := newStore()
+		st.SetFunc = func(context.Context, string, store.Write) (bool, string, error) {
+			return false, "", store.ErrInvalidNotes
+		}
+		h, reqs := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		values := url.Values{"key": {"k1"}, "value": {"v"}, "format": {"text"}, "notes": {"a\x00b"}}
+		h.handleKeyCreate(rec, request(http.MethodPost, "/web/keys", "", values))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "#modal-content", rec.Header().Get("HX-Retarget"))
+		assert.Contains(t, rec.Body.String(), "Notes must be text without NUL characters")
+		assert.Empty(t, *reqs)
+	})
+
+	t.Run("invalid notes on update keep the form version", func(t *testing.T) {
+		// pins the redrawn edit form losing updated_at, which turned the retry into an unconditional write
+		st := newStore()
+		st.SetWithVersionFunc = func(context.Context, string, store.Write, time.Time) (string, error) {
+			return "", store.ErrInvalidNotes
+		}
+		h, reqs := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		values := url.Values{"value": {"v"}, "format": {"text"}, "notes": {"a\x00b"}, "updated_at": {"7"}}
+		h.handleKeyUpdate(rec, request(http.MethodPut, "/web/keys/k1", "k1", values))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "Notes must be text without NUL characters")
+		assert.Contains(t, rec.Body.String(), `name="updated_at" value="7"`)
+		assert.Empty(t, *reqs)
+	})
+
+	t.Run("update with notes field replaces notes", func(t *testing.T) {
+		st := newStore()
+		h, reqs := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		values := url.Values{"value": {"v"}, "format": {"text"}, "notes": {""}}
+		h.handleKeyUpdate(rec, request(http.MethodPut, "/web/keys/k1", "k1", values))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetWithVersionCalls(), 1)
+		require.NotNil(t, st.SetWithVersionCalls()[0].W.Notes)
+		assert.Empty(t, *st.SetWithVersionCalls()[0].W.Notes)
+		require.Len(t, *reqs, 1)
+		assert.Equal(t, "kept note", (*reqs)[0].Notes)
+	})
+
+	t.Run("update without notes field keeps notes", func(t *testing.T) {
+		st := newStore()
+		h, reqs := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		h.handleKeyUpdate(rec, request(http.MethodPut, "/web/keys/k1", "k1", url.Values{"value": {"v"}, "format": {"text"}}))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetWithVersionCalls(), 1)
+		assert.Nil(t, st.SetWithVersionCalls()[0].W.Notes)
+		require.Len(t, *reqs, 1)
+		assert.Equal(t, "kept note", (*reqs)[0].Notes)
+	})
+
+	t.Run("update conflict shows server notes only to reader", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			perm func(string, string, bool) bool
+			want bool
+		}{{name: "reader", perm: readWrite, want: true}, {name: "write-only", perm: writeOnly, want: false}} {
+			t.Run(tc.name, func(t *testing.T) {
+				st := newStore()
+				st.SetWithVersionFunc = func(context.Context, string, store.Write, time.Time) (string, error) {
+					return "", &store.ConflictError{Info: store.ConflictInfo{CurrentValue: []byte("server value"),
+						CurrentFormat: "text", CurrentNotes: "server note"}}
+				}
+				h, _ := newHandler(t, st, tc.perm)
+				rec := httptest.NewRecorder()
+				values := url.Values{"value": {"mine"}, "format": {"text"}, "notes": {"my note"}, "updated_at": {"1"}}
+				h.handleKeyUpdate(rec, request(http.MethodPut, "/web/keys/k1", "k1", values))
+				assert.Equal(t, http.StatusOK, rec.Code)
+				assert.Contains(t, rec.Body.String(), "my note")
+				assert.Equal(t, tc.want, strings.Contains(rec.Body.String(), "server note"))
+			})
+		}
+	})
+
+	t.Run("revision shows notes", func(t *testing.T) {
+		h, _ := newHandler(t, newStore(), readWrite)
+		rec := httptest.NewRecorder()
+		h.handleKeyRevision(rec, request(http.MethodGet, "/web/keys/revision/k1?rev=abc1234", "k1", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "revision note")
+	})
+
+	t.Run("restore writes revision notes", func(t *testing.T) {
+		st := newStore()
+		h, reqs := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		h.handleKeyRestore(rec, request(http.MethodPost, "/web/keys/restore/k1", "k1", url.Values{"rev": {"abc1234"}}))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetCalls(), 1)
+		require.NotNil(t, st.SetCalls()[0].W.Notes)
+		assert.Equal(t, "revision note", *st.SetCalls()[0].W.Notes)
+		require.Len(t, *reqs, 1)
+		assert.Equal(t, "revision note", (*reqs)[0].Notes)
+	})
+
+	t.Run("history lists notes", func(t *testing.T) {
+		h, _ := newHandler(t, newStore(), readWrite)
+		rec := httptest.NewRecorder()
+		h.handleKeyHistory(rec, request(http.MethodGet, "/web/keys/history/k1", "k1", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "history note")
+	})
+
+	t.Run("key list marks keys with notes", func(t *testing.T) {
+		st := newStore()
+		st.ListFunc = func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) {
+			return []store.KeyInfo{{Key: "with", HasNotes: true}, {Key: "without"}}, nil
+		}
+		h, _ := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		h.handleKeyList(rec, request(http.MethodGet, "/web/keys", "", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, 1, strings.Count(rec.Body.String(), `class="notes-icon"`))
+	})
+
+	t.Run("notes form", func(t *testing.T) {
+		h, _ := newHandler(t, newStore(), readWrite)
+		rec := httptest.NewRecorder()
+		h.handleNotesEdit(rec, request(http.MethodGet, "/web/notes/k1", "k1", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), `id="notes-form"`)
+		assert.Contains(t, rec.Body.String(), "stored note")
+		assert.Contains(t, rec.Body.String(), strconv.FormatInt(version.UnixNano(), 10))
+	})
+
+	t.Run("notes field keeps a leading newline", func(t *testing.T) {
+		st := newStore()
+		st.GetEntryFunc = func(context.Context, string) (store.Entry, error) {
+			return store.Entry{Value: []byte("v"), Notes: "\nfirst line", UpdatedAt: version}, nil
+		}
+		h, _ := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		h.handleNotesEdit(rec, request(http.MethodGet, "/web/notes/k1", "k1", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "placeholder=\"Optional notes...\">\n\nfirst line</textarea>")
+	})
+
+	t.Run("notes form requires read and write", func(t *testing.T) {
+		h, _ := newHandler(t, newStore(), writeOnly)
+		rec := httptest.NewRecorder()
+		h.handleNotesEdit(rec, request(http.MethodGet, "/web/notes/k1", "k1", nil))
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+	})
+
+	t.Run("notes form missing key", func(t *testing.T) {
+		st := newStore()
+		st.GetEntryFunc = func(context.Context, string) (store.Entry, error) { return store.Entry{}, store.ErrNotFound }
+		h, _ := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		h.handleNotesEdit(rec, request(http.MethodGet, "/web/notes/k1", "k1", nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+	})
+
+	t.Run("notes update", func(t *testing.T) {
+		st := newStore()
+		h, reqs := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		values := url.Values{"notes": {"new note"}, "updated_at": {strconv.FormatInt(version.UnixNano(), 10)}}
+		h.handleNotesUpdate(rec, request(http.MethodPut, "/web/notes/k1", "k1", values))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetNotesCalls(), 1)
+		assert.Equal(t, "new note", st.SetNotesCalls()[0].Notes)
+		assert.True(t, version.Equal(st.SetNotesCalls()[0].ExpectedVersion))
+		require.Len(t, *reqs, 1)
+		assert.Equal(t, git.CommitRequest{Key: "k1", Value: []byte("$ZK$dGVzdA=="), Operation: "set", Format: "json",
+			Notes: "new note", Author: (*reqs)[0].Author}, (*reqs)[0])
+	})
+
+	t.Run("notes update with force overwrite skips version check", func(t *testing.T) {
+		st := newStore()
+		h, _ := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		values := url.Values{"notes": {"n"}, "updated_at": {"1"}, "force_overwrite": {"true"}}
+		h.handleNotesUpdate(rec, request(http.MethodPut, "/web/notes/k1", "k1", values))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetNotesCalls(), 1)
+		assert.True(t, st.SetNotesCalls()[0].ExpectedVersion.IsZero())
+	})
+
+	t.Run("notes update conflict", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			perm func(string, string, bool) bool
+			want bool
+		}{{name: "reader", perm: readWrite, want: true}, {name: "write-only", perm: writeOnly, want: false}} {
+			t.Run(tc.name, func(t *testing.T) {
+				st := newStore()
+				st.SetNotesFunc = func(context.Context, string, string, time.Time) (store.Entry, error) {
+					return store.Entry{}, &store.ConflictError{Info: store.ConflictInfo{CurrentNotes: "server note", CurrentVersion: version}}
+				}
+				h, reqs := newHandler(t, st, tc.perm)
+				rec := httptest.NewRecorder()
+				values := url.Values{"notes": {"my note"}, "updated_at": {"1"}}
+				h.handleNotesUpdate(rec, request(http.MethodPut, "/web/notes/k1", "k1", values))
+				assert.Equal(t, http.StatusOK, rec.Code)
+				assert.Equal(t, "#modal-content", rec.Header().Get("HX-Retarget"))
+				assert.Contains(t, rec.Body.String(), "Conflict detected")
+				assert.Contains(t, rec.Body.String(), "my note")
+				assert.Equal(t, tc.want, strings.Contains(rec.Body.String(), "server note"))
+				assert.Empty(t, *reqs)
+			})
+		}
+	})
+
+	t.Run("notes update with invalid notes re-renders the notes form", func(t *testing.T) {
+		st := newStore()
+		st.SetNotesFunc = func(context.Context, string, string, time.Time) (store.Entry, error) {
+			return store.Entry{}, store.ErrInvalidNotes
+		}
+		h, reqs := newHandler(t, st, readWrite)
+		rec := httptest.NewRecorder()
+		h.handleNotesUpdate(rec, request(http.MethodPut, "/web/notes/k1", "k1", url.Values{"notes": {"a\x00b"}, "updated_at": {"7"}}))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "#modal-content", rec.Header().Get("HX-Retarget"))
+		assert.Contains(t, rec.Body.String(), `id="notes-form"`)
+		assert.Contains(t, rec.Body.String(), "Notes must be text without NUL characters")
+		assert.Contains(t, rec.Body.String(), `name="updated_at" value="7"`)
+		assert.Empty(t, *reqs)
+	})
+
+	t.Run("notes update errors", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			perm     func(string, string, bool) bool
+			err      error
+			wantCode int
+		}{
+			{name: "forbidden", perm: func(string, string, bool) bool { return false }, wantCode: http.StatusForbidden},
+			{name: "missing key", perm: readWrite, err: store.ErrNotFound, wantCode: http.StatusNotFound},
+			{name: "db error", perm: readWrite, err: errors.New("db error"), wantCode: http.StatusInternalServerError},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				st := newStore()
+				st.SetNotesFunc = func(context.Context, string, string, time.Time) (store.Entry, error) { return store.Entry{}, tc.err }
+				h, reqs := newHandler(t, st, tc.perm)
+				rec := httptest.NewRecorder()
+				h.handleNotesUpdate(rec, request(http.MethodPut, "/web/notes/k1", "k1", url.Values{"notes": {"n"}}))
+				assert.Equal(t, tc.wantCode, rec.Code)
+				assert.Empty(t, *reqs)
+			})
+		}
 	})
 }

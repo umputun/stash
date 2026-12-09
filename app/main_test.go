@@ -1013,7 +1013,7 @@ func TestRunRestore_EncryptedSecrets(t *testing.T) {
 
 	existing, err := store.New(dbPath)
 	require.NoError(t, err)
-	_, err = existing.Set(t.Context(), "keep/me", []byte("still-here"), "text")
+	_, _, err = existing.Set(t.Context(), "keep/me", store.Write{Value: []byte("still-here"), Format: "text"})
 	require.NoError(t, err)
 	require.NoError(t, existing.Close())
 
@@ -2883,9 +2883,9 @@ func TestRunServer_GitURLSyncsFromDatabase(t *testing.T) {
 	dbPath := filepath.Join(tmpDir, "test.db")
 	db, err := store.New(dbPath)
 	require.NoError(t, err)
-	_, err = db.Set(t.Context(), "app/a", []byte("new"), "json")
+	_, _, err = db.Set(t.Context(), "app/a", store.Write{Value: []byte("new"), Format: "json"})
 	require.NoError(t, err)
-	_, err = db.Set(t.Context(), "app/b", []byte("b"), "text")
+	_, _, err = db.Set(t.Context(), "app/b", store.Write{Value: []byte("b"), Format: "text"})
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
@@ -3032,7 +3032,7 @@ func TestRunServer_GitURLRefusesUnreadableSecret(t *testing.T) {
 	require.NoError(t, err)
 	db, err := store.New(dbPath, store.WithEncryptor(crypto))
 	require.NoError(t, err)
-	_, err = db.Set(t.Context(), "app/secrets/db", []byte("pw"), "text")
+	_, _, err = db.Set(t.Context(), "app/secrets/db", store.Write{Value: []byte("pw"), Format: "text"})
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 

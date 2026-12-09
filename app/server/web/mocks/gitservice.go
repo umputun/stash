@@ -15,7 +15,7 @@ import (
 //
 //		// make and configure a mocked web.GitService
 //		mockedGitService := &GitServiceMock{
-//			GetRevisionFunc: func(key string, rev string) ([]byte, string, error) {
+//			GetRevisionFunc: func(key string, rev string) (git.KeyValue, error) {
 //				panic("mock out the GetRevision method")
 //			},
 //			HistoryFunc: func(key string, limit int) ([]git.HistoryEntry, error) {
@@ -32,7 +32,7 @@ import (
 //	}
 type GitServiceMock struct {
 	// GetRevisionFunc mocks the GetRevision method.
-	GetRevisionFunc func(key string, rev string) ([]byte, string, error)
+	GetRevisionFunc func(key string, rev string) (git.KeyValue, error)
 
 	// HistoryFunc mocks the History method.
 	HistoryFunc func(key string, limit int) ([]git.HistoryEntry, error)
@@ -68,7 +68,7 @@ type GitServiceMock struct {
 }
 
 // GetRevision calls GetRevisionFunc.
-func (mock *GitServiceMock) GetRevision(key string, rev string) ([]byte, string, error) {
+func (mock *GitServiceMock) GetRevision(key string, rev string) (git.KeyValue, error) {
 	if mock.GetRevisionFunc == nil {
 		panic("GitServiceMock.GetRevisionFunc: method is nil but GitService.GetRevision was just called")
 	}

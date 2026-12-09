@@ -172,6 +172,35 @@ func TestMiddleware(t *testing.T) {
 		assert.Equal(t, enum.ActorTypeToken, capturedEntry.ActorType)
 	})
 
+	t.Run("logs notes requests against their key", func(t *testing.T) {
+		tests := []struct {
+			method     string
+			wantAction enum.AuditAction
+		}{
+			{method: http.MethodGet, wantAction: enum.AuditActionRead},
+			{method: http.MethodPut, wantAction: enum.AuditActionUpdate},
+		}
+		for _, tc := range tests {
+			t.Run(tc.method, func(t *testing.T) {
+				auditStore := &mocks.StoreMock{LogAuditFunc: func(context.Context, store.AuditEntry) error { return nil }}
+				handler := Middleware(auditStore, nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("note text"))
+				}))
+
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, httptest.NewRequest(tc.method, "/notes/app/config", http.NoBody))
+
+				require.Len(t, auditStore.LogAuditCalls(), 1)
+				entry := auditStore.LogAuditCalls()[0].Entry
+				assert.Equal(t, "app/config", entry.Key)
+				assert.Equal(t, tc.wantAction, entry.Action)
+				assert.Equal(t, enum.AuditResultSuccess, entry.Result)
+				assert.Nil(t, entry.ValueSize)
+			})
+		}
+	})
+
 	t.Run("logs audit entry for kv DELETE", func(t *testing.T) {
 		var capturedEntry store.AuditEntry
 		auditStore := &mocks.StoreMock{

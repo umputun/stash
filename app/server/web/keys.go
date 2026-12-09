@@ -48,13 +48,14 @@ func (h *Handler) handleKeyNew(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := templateData{
-		IsNew:    true,
-		Format:   stash.FormatText.String(),
-		Formats:  h.Validator.SupportedFormats(),
-		Theme:    h.getTheme(r),
-		BaseURL:  h.BaseURL,
-		CanWrite: true,
-		Username: username,
+		IsNew:      true,
+		Format:     stash.FormatText.String(),
+		Formats:    h.Validator.SupportedFormats(),
+		NotesField: true,
+		Theme:      h.getTheme(r),
+		BaseURL:    h.BaseURL,
+		CanWrite:   true,
+		Username:   username,
 	}
 	if err := h.tmpl.ExecuteTemplate(w, "form", data); err != nil {
 		log.Printf("[ERROR] failed to execute template: %v", err)
@@ -72,20 +73,11 @@ func (h *Handler) handleKeyView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	value, format, err := h.Store.GetWithFormat(r.Context(), key)
-	if err != nil {
-		if errors.Is(err, store.ErrSecretsNotConfigured) {
-			h.renderError(w, "Secrets not configured: keys with 'secrets' in path require --secrets.key")
-			return
-		}
-		if errors.Is(err, store.ErrNotFound) {
-			http.Error(w, "key not found", http.StatusNotFound)
-			return
-		}
-		log.Printf("[ERROR] failed to get key: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+	entry, ok := h.getEntry(w, r, key)
+	if !ok {
 		return
 	}
+	value, format := entry.Value, entry.Format
 
 	log.Printf("[DEBUG] view %s (%d bytes, format=%s)", key, len(value), format)
 	valueSize := len(value)
@@ -106,6 +98,7 @@ func (h *Handler) handleKeyView(w http.ResponseWriter, r *http.Request) {
 		Format:         format,
 		IsBinary:       isBinary,
 		ZKEncrypted:    stash.IsZKEncrypted(value),
+		Notes:          entry.Notes,
 		Theme:          h.getTheme(r),
 		BaseURL:        h.BaseURL,
 		CanWrite:       h.Auth.CheckUserPermission(username, key, true),
@@ -129,46 +122,36 @@ func (h *Handler) handleKeyEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	value, format, err := h.Store.GetWithFormat(r.Context(), key)
-	if err != nil {
-		if errors.Is(err, store.ErrSecretsNotConfigured) {
-			h.renderError(w, "Secrets not configured: keys with 'secrets' in path require --secrets.key")
-			return
-		}
-		if errors.Is(err, store.ErrNotFound) {
-			http.Error(w, "key not found", http.StatusNotFound)
-			return
-		}
-		log.Printf("[ERROR] failed to get key: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+	entry, ok := h.getEntry(w, r, key)
+	if !ok {
 		return
 	}
 
 	// block editing of ZK-encrypted keys (must use client library with passphrase)
-	if stash.IsZKEncrypted(value) {
+	if stash.IsZKEncrypted(entry.Value) {
 		h.renderError(w, "Cannot edit: this key is encrypted with zero-knowledge encryption."+
 			" Use the client library with your passphrase to modify it.")
 		return
 	}
 
-	// get key info for conflict detection (updated_at timestamp as nanoseconds)
-	var updatedAt int64
-	if info, infoErr := h.Store.GetInfo(r.Context(), key); infoErr == nil {
-		updatedAt = info.UpdatedAt.UnixNano()
-	}
-
-	displayValue, isBinary := h.valueForDisplay(value)
+	// notes are shown only to readers; a form without the field keeps them on save
+	canRead := h.Auth.CheckUserPermission(username, key, false)
+	displayValue, isBinary := h.valueForDisplay(entry.Value)
 	data := templateData{
 		Key:          key,
 		Value:        displayValue,
-		Format:       format,
+		Format:       entry.Format,
 		Formats:      h.Validator.SupportedFormats(),
 		IsBinary:     isBinary,
+		NotesField:   canRead,
 		Theme:        h.getTheme(r),
 		BaseURL:      h.BaseURL,
 		CanWrite:     true,
 		Username:     username,
-		conflictData: conflictData{UpdatedAt: updatedAt},
+		conflictData: conflictData{UpdatedAt: entry.UpdatedAt.UnixNano()},
+	}
+	if canRead {
+		data.Notes = entry.Notes
 	}
 
 	if err := h.tmpl.ExecuteTemplate(w, "form", data); err != nil {
@@ -185,6 +168,7 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
 
 	key := store.NormalizeKey(r.FormValue("key"))
 	valueStr := r.FormValue("value")
+	notes := r.FormValue("notes")
 	isBinary := r.FormValue("is_binary") == formValueTrue
 	format := r.FormValue("format")
 	if !h.Validator.IsValidFormat(format) {
@@ -200,7 +184,7 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
 	username := h.getCurrentUser(r)
 	if !h.Auth.CheckUserPermission(username, key, true) {
 		h.renderFormError(w, templateData{
-			Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(),
+			Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(), Notes: notes, NotesField: true,
 			IsNew: true, Error: "Access denied: you don't have write permission for this key prefix",
 			BaseURL: h.BaseURL, CanWrite: false, Username: username,
 		})
@@ -212,7 +196,7 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
 	if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
 		if errors.Is(getErr, store.ErrSecretsNotConfigured) {
 			h.renderFormError(w, templateData{
-				Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(),
+				Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(), Notes: notes, NotesField: true,
 				IsNew: true, Error: "Secrets not configured: keys with 'secrets' in path require --secrets.key",
 				BaseURL: h.BaseURL, CanWrite: true, Username: username,
 			})
@@ -224,7 +208,7 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if getErr == nil {
 		h.renderFormError(w, templateData{
-			Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(),
+			Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(), Notes: notes, NotesField: true,
 			IsNew: true, Error: fmt.Sprintf("key %q already exists", key),
 			BaseURL: h.BaseURL, CanWrite: true, Username: username,
 		})
@@ -242,7 +226,7 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
 	if !force && !isBinary {
 		if valErr := h.Validator.Validate(format, value); valErr != nil {
 			h.renderFormError(w, templateData{
-				Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(),
+				Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(), Notes: notes, NotesField: true,
 				IsNew: true, Error: valErr.Error(), CanForce: true,
 				BaseURL: h.BaseURL, CanWrite: true, Username: username,
 			})
@@ -251,17 +235,17 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = h.write(func() (git.CommitRequest, error) {
-		if _, setErr := h.Store.Set(r.Context(), key, value, format); setErr != nil {
+		if _, _, setErr := h.Store.Set(r.Context(), key, store.Write{Value: value, Format: format, Notes: &notes}); setErr != nil {
 			return git.CommitRequest{}, fmt.Errorf("set %q: %w", key, setErr)
 		}
-		return git.CommitRequest{Key: key, Value: value, Operation: "set", Format: format, Author: h.getAuthor(username)}, nil
+		return git.CommitRequest{Key: key, Value: value, Operation: "set", Format: format, Notes: notes,
+			Author: h.getAuthor(username)}, nil
 	})
 	if err != nil {
-		if errors.Is(err, store.ErrSecretsNotConfigured) {
+		if msg, ok := h.formErrorMessage(err); ok {
 			h.renderFormError(w, templateData{
-				Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(),
-				IsNew: true, Error: "Secrets not configured: keys with 'secrets' in path require --secrets.key",
-				BaseURL: h.BaseURL, CanWrite: true, Username: username,
+				Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(), Notes: notes, NotesField: true,
+				IsNew: true, Error: msg, BaseURL: h.BaseURL, CanWrite: true, Username: username,
 			})
 			return
 		}
@@ -292,12 +276,19 @@ func (h *Handler) handleKeyUpdate(w http.ResponseWriter, r *http.Request) {
 	if !h.Validator.IsValidFormat(format) {
 		format = stash.FormatText.String()
 	}
+	// a form without the notes field keeps the stored notes
+	notesText, notesField := r.PostForm.Get("notes"), r.PostForm.Has("notes")
+	var notes *string
+	if notesField {
+		notes = &notesText
+	}
 
 	// check write permission
 	username := h.getCurrentUser(r)
 	if !h.Auth.CheckUserPermission(username, key, true) {
 		h.renderFormError(w, templateData{
 			Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(),
+			Notes: notesText, NotesField: notesField,
 			IsBinary: isBinary, IsNew: false, Error: "Access denied: you don't have write permission for this key",
 			BaseURL: h.BaseURL, CanWrite: false, Username: username,
 		})
@@ -316,7 +307,7 @@ func (h *Handler) handleKeyUpdate(w http.ResponseWriter, r *http.Request) {
 	if !force && !isBinary {
 		if validationErr := h.Validator.Validate(format, value); validationErr != nil {
 			h.renderValidationError(w, validationErrorParams{
-				Key: key, Value: valueStr, Format: format, IsBinary: isBinary,
+				Key: key, Value: valueStr, Format: format, IsBinary: isBinary, Notes: notesText, NotesField: notesField,
 				Username: username, Error: validationErr.Error(), UpdatedAt: formUpdatedAt,
 			})
 			return
@@ -331,24 +322,28 @@ func (h *Handler) handleKeyUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = h.write(func() (git.CommitRequest, error) {
-		if setErr := h.Store.SetWithVersion(r.Context(), key, value, format, expectedVersion); setErr != nil {
+		wr := store.Write{Value: value, Format: format, Notes: notes}
+		stored, setErr := h.Store.SetWithVersion(r.Context(), key, wr, expectedVersion)
+		if setErr != nil {
 			return git.CommitRequest{}, fmt.Errorf("set %q: %w", key, setErr)
 		}
-		return git.CommitRequest{Key: key, Value: value, Operation: "set", Format: format, Author: h.getAuthor(username)}, nil
+		return git.CommitRequest{Key: key, Value: value, Operation: "set", Format: format, Notes: stored,
+			Author: h.getAuthor(username)}, nil
 	})
 	if err != nil {
-		if errors.Is(err, store.ErrSecretsNotConfigured) {
+		if msg, ok := h.formErrorMessage(err); ok {
 			h.renderFormError(w, templateData{
 				Key: key, Value: valueStr, Format: format, Formats: h.Validator.SupportedFormats(),
-				IsBinary: isBinary, IsNew: false,
-				Error:   "Secrets not configured: keys with 'secrets' in path require --secrets.key",
-				BaseURL: h.BaseURL, CanWrite: true, Username: username,
+				Notes: notesText, NotesField: notesField, IsBinary: isBinary, IsNew: false,
+				Error: msg, BaseURL: h.BaseURL, CanWrite: true, Username: username,
+				conflictData: conflictData{UpdatedAt: formUpdatedAt},
 			})
 			return
 		}
 		if conflictErr, ok := errors.AsType[*store.ConflictError](err); ok {
 			h.renderConflictError(w, conflictErrorParams{
-				Key: key, Value: valueStr, Format: format, IsBinary: isBinary,
+				Key: key, Value: valueStr, Format: format, IsBinary: isBinary, Notes: notesText, NotesField: notesField,
+				CanRead:  h.Auth.CheckUserPermission(username, key, false),
 				Username: username, FormUpdatedAt: formUpdatedAt, ConflictErr: conflictErr,
 			})
 			return
@@ -460,26 +455,27 @@ func (h *Handler) handleKeyRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	value, format, err := h.Git.GetRevision(key, rev)
+	kv, err := h.Git.GetRevision(key, rev)
 	if err != nil {
 		log.Printf("[ERROR] failed to get revision %s for %s: %v", rev, key, err)
 		http.Error(w, "revision not found", http.StatusNotFound)
 		return
 	}
 
-	displayValue, isBinary := h.valueForDisplay(value)
+	displayValue, isBinary := h.valueForDisplay(kv.Value)
 
 	var highlightedVal template.HTML
 	if !isBinary {
-		highlightedVal = h.highlighter.Code(displayValue, format)
+		highlightedVal = h.highlighter.Code(displayValue, kv.Format)
 	}
 
 	data := templateData{
 		Key:            key,
 		Value:          displayValue,
 		HighlightedVal: highlightedVal,
-		Format:         format,
+		Format:         kv.Format,
 		IsBinary:       isBinary,
+		Notes:          kv.Notes,
 		Theme:          h.getTheme(r),
 		BaseURL:        h.BaseURL,
 		CanWrite:       h.Auth.CheckUserPermission(username, key, true),
@@ -515,8 +511,7 @@ func (h *Handler) handleKeyRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// get value at revision
-	value, format, err := h.Git.GetRevision(key, rev)
+	kv, err := h.Git.GetRevision(key, rev)
 	if err != nil {
 		log.Printf("[ERROR] failed to get revision %s for %s: %v", rev, key, err)
 		http.Error(w, "revision not found", http.StatusNotFound)
@@ -524,10 +519,11 @@ func (h *Handler) handleKeyRestore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = h.write(func() (git.CommitRequest, error) {
-		if _, setErr := h.Store.Set(r.Context(), key, value, format); setErr != nil {
+		if _, _, setErr := h.Store.Set(r.Context(), key, store.Write{Value: kv.Value, Format: kv.Format, Notes: &kv.Notes}); setErr != nil {
 			return git.CommitRequest{}, fmt.Errorf("set %q: %w", key, setErr)
 		}
-		return git.CommitRequest{Key: key, Value: value, Operation: "restore", Format: format, Author: h.getAuthor(username)}, nil
+		return git.CommitRequest{Key: key, Value: kv.Value, Operation: "restore", Format: kv.Format, Notes: kv.Notes,
+			Author: h.getAuthor(username)}, nil
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrSecretsNotConfigured) {
@@ -540,21 +536,152 @@ func (h *Handler) handleKeyRestore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Printf("[INFO] restore %q to revision %s by %s", key, rev, h.getIdentityForLog(r))
-	valueSize := len(value)
+	valueSize := len(kv.Value)
 	h.logAudit(r, key, enum.AuditActionUpdate, enum.AuditResultSuccess, &valueSize)
 	h.publishEvent(key, enum.AuditActionUpdate)
 	h.handleKeyList(w, r) // return updated keys table
 }
 
+// handleNotesEdit renders the notes-only form, used for ZK-encrypted keys whose value the server
+// cannot edit.
+func (h *Handler) handleNotesEdit(w http.ResponseWriter, r *http.Request) {
+	key := store.NormalizeKey(r.PathValue("key"))
+
+	username := h.getCurrentUser(r)
+	if !h.Auth.CheckUserPermission(username, key, false) || !h.Auth.CheckUserPermission(username, key, true) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	entry, ok := h.getEntry(w, r, key)
+	if !ok {
+		return
+	}
+
+	h.renderNotesForm(w, templateData{
+		Key: key, Notes: entry.Notes, BaseURL: h.BaseURL, CanWrite: true, Username: username,
+		conflictData: conflictData{UpdatedAt: entry.UpdatedAt.UnixNano()},
+	})
+}
+
+// handleNotesUpdate replaces the notes of a key, leaving its value and format untouched.
+func (h *Handler) handleNotesUpdate(w http.ResponseWriter, r *http.Request) {
+	key := store.NormalizeKey(r.PathValue("key"))
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	notes := r.FormValue("notes")
+
+	username := h.getCurrentUser(r)
+	if !h.Auth.CheckUserPermission(username, key, true) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	formUpdatedAt, _ := strconv.ParseInt(r.FormValue("updated_at"), 10, 64)
+	var expectedVersion time.Time
+	if r.FormValue("force_overwrite") != formValueTrue && formUpdatedAt > 0 {
+		expectedVersion = time.Unix(0, formUpdatedAt).UTC()
+	}
+
+	err := h.write(func() (git.CommitRequest, error) {
+		entry, setErr := h.Store.SetNotes(r.Context(), key, notes, expectedVersion)
+		if setErr != nil {
+			return git.CommitRequest{}, fmt.Errorf("set notes %q: %w", key, setErr)
+		}
+		return git.CommitRequest{Key: key, Value: entry.Value, Operation: "set", Format: entry.Format, Notes: notes,
+			Author: h.getAuthor(username)}, nil
+	})
+	if conflictErr, ok := errors.AsType[*store.ConflictError](err); ok {
+		data := templateData{
+			Key: key, Notes: notes, BaseURL: h.BaseURL, CanWrite: true, Username: username,
+			conflictData: conflictData{
+				Conflict:        true,
+				ServerUpdatedAt: conflictErr.Info.CurrentVersion.UnixNano(),
+				UpdatedAt:       formUpdatedAt,
+			},
+		}
+		if h.Auth.CheckUserPermission(username, key, false) {
+			data.ServerNotes = conflictErr.Info.CurrentNotes
+		}
+		h.renderNotesForm(w, data)
+		return
+	}
+	if msg, ok := h.formErrorMessage(err); ok {
+		h.renderNotesForm(w, templateData{
+			Key: key, Notes: notes, Error: msg, BaseURL: h.BaseURL, CanWrite: true, Username: username,
+			conflictData: conflictData{UpdatedAt: formUpdatedAt},
+		})
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		http.Error(w, "key not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		log.Printf("[ERROR] failed to set notes for %s: %v", key, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	log.Printf("[INFO] update notes %q (%d bytes) by %s", key, len(notes), h.getIdentityForLog(r))
+	h.logAudit(r, key, enum.AuditActionUpdate, enum.AuditResultSuccess, nil)
+	h.publishEvent(key, enum.AuditActionUpdate)
+	h.handleKeyList(w, r) // return updated keys table
+}
+
+// renderNotesForm renders the notes-only form into the drawer, also when a submit targets the key list.
+func (h *Handler) renderNotesForm(w http.ResponseWriter, data templateData) {
+	w.Header().Set("HX-Retarget", "#modal-content")
+	w.Header().Set("HX-Reswap", "innerHTML")
+	if err := h.tmpl.ExecuteTemplate(w, "notes-form", data); err != nil {
+		log.Printf("[ERROR] failed to execute template: %v", err)
+	}
+}
+
+// formErrorMessage returns the message shown in a form for a store write error the user can fix.
+func (h *Handler) formErrorMessage(err error) (string, bool) {
+	switch {
+	case errors.Is(err, store.ErrSecretsNotConfigured):
+		return "Secrets not configured: keys with 'secrets' in path require --secrets.key", true
+	case errors.Is(err, store.ErrInvalidNotes):
+		return "Notes must be text without NUL characters", true
+	default:
+		return "", false
+	}
+}
+
+// getEntry reads the key's entry for a view or form, writing the error response when it fails.
+func (h *Handler) getEntry(w http.ResponseWriter, r *http.Request, key string) (store.Entry, bool) {
+	entry, err := h.Store.GetEntry(r.Context(), key)
+	if errors.Is(err, store.ErrSecretsNotConfigured) {
+		h.renderError(w, "Secrets not configured: keys with 'secrets' in path require --secrets.key")
+		return store.Entry{}, false
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		http.Error(w, "key not found", http.StatusNotFound)
+		return store.Entry{}, false
+	}
+	if err != nil {
+		log.Printf("[ERROR] failed to get key: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return store.Entry{}, false
+	}
+	return entry, true
+}
+
 // validationErrorParams holds parameters for rendering a validation error form.
 type validationErrorParams struct {
-	Key       string
-	Value     string
-	Format    string
-	IsBinary  bool
-	Username  string
-	Error     string
-	UpdatedAt int64 // original timestamp from form (preserve for conflict detection on retry)
+	Key        string
+	Value      string
+	Format     string
+	IsBinary   bool
+	Username   string
+	Error      string
+	UpdatedAt  int64 // original timestamp from form (preserve for conflict detection on retry)
+	Notes      string
+	NotesField bool
 }
 
 // renderValidationError re-renders the form with a validation error message.
@@ -569,6 +696,8 @@ func (h *Handler) renderValidationError(w http.ResponseWriter, p validationError
 		Formats:      h.Validator.SupportedFormats(),
 		IsBinary:     p.IsBinary,
 		IsNew:        false,
+		Notes:        p.Notes,
+		NotesField:   p.NotesField,
 		Error:        p.Error,
 		CanForce:     true,
 		BaseURL:      h.BaseURL,
@@ -608,6 +737,9 @@ type conflictErrorParams struct {
 	Username      string
 	FormUpdatedAt int64
 	ConflictErr   *store.ConflictError
+	Notes         string
+	NotesField    bool
+	CanRead       bool // user may see the server's current notes
 }
 
 // renderConflictError renders the form with conflict data when optimistic lock fails.
@@ -616,15 +748,17 @@ func (h *Handler) renderConflictError(w http.ResponseWriter, p conflictErrorPara
 	w.Header().Set("HX-Retarget", "#modal-content")
 	w.Header().Set("HX-Reswap", "innerHTML")
 	data := templateData{
-		Key:      p.Key,
-		Value:    p.Value,
-		Format:   p.Format,
-		Formats:  h.Validator.SupportedFormats(),
-		IsBinary: p.IsBinary,
-		IsNew:    false,
-		BaseURL:  h.BaseURL,
-		CanWrite: true,
-		Username: p.Username,
+		Key:        p.Key,
+		Value:      p.Value,
+		Format:     p.Format,
+		Formats:    h.Validator.SupportedFormats(),
+		IsBinary:   p.IsBinary,
+		IsNew:      false,
+		Notes:      p.Notes,
+		NotesField: p.NotesField,
+		BaseURL:    h.BaseURL,
+		CanWrite:   true,
+		Username:   p.Username,
 		conflictData: conflictData{
 			Conflict:        true,
 			ServerValue:     serverDisplayValue,
@@ -632,6 +766,9 @@ func (h *Handler) renderConflictError(w http.ResponseWriter, p conflictErrorPara
 			ServerUpdatedAt: p.ConflictErr.Info.CurrentVersion.UnixNano(),
 			UpdatedAt:       p.FormUpdatedAt,
 		},
+	}
+	if p.CanRead {
+		data.ServerNotes = p.ConflictErr.Info.CurrentNotes
 	}
 	if err := h.tmpl.ExecuteTemplate(w, "form", data); err != nil {
 		log.Printf("[ERROR] failed to execute template: %v", err)

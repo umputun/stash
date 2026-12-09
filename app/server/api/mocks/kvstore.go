@@ -6,6 +6,7 @@ package mocks
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/umputun/stash/app/enum"
 	"github.com/umputun/stash/app/store"
@@ -23,6 +24,9 @@ import (
 //			GetFunc: func(ctx context.Context, key string) ([]byte, error) {
 //				panic("mock out the Get method")
 //			},
+//			GetInfoFunc: func(ctx context.Context, key string) (store.KeyInfo, error) {
+//				panic("mock out the GetInfo method")
+//			},
 //			GetWithFormatFunc: func(ctx context.Context, key string) ([]byte, string, error) {
 //				panic("mock out the GetWithFormat method")
 //			},
@@ -32,8 +36,11 @@ import (
 //			SecretsEnabledFunc: func() bool {
 //				panic("mock out the SecretsEnabled method")
 //			},
-//			SetFunc: func(ctx context.Context, key string, value []byte, format string) (bool, error) {
+//			SetFunc: func(ctx context.Context, key string, w store.Write) (bool, string, error) {
 //				panic("mock out the Set method")
+//			},
+//			SetNotesFunc: func(ctx context.Context, key string, notes string, expectedVersion time.Time) (store.Entry, error) {
+//				panic("mock out the SetNotes method")
 //			},
 //		}
 //
@@ -48,6 +55,9 @@ type KVStoreMock struct {
 	// GetFunc mocks the Get method.
 	GetFunc func(ctx context.Context, key string) ([]byte, error)
 
+	// GetInfoFunc mocks the GetInfo method.
+	GetInfoFunc func(ctx context.Context, key string) (store.KeyInfo, error)
+
 	// GetWithFormatFunc mocks the GetWithFormat method.
 	GetWithFormatFunc func(ctx context.Context, key string) ([]byte, string, error)
 
@@ -58,7 +68,10 @@ type KVStoreMock struct {
 	SecretsEnabledFunc func() bool
 
 	// SetFunc mocks the Set method.
-	SetFunc func(ctx context.Context, key string, value []byte, format string) (bool, error)
+	SetFunc func(ctx context.Context, key string, w store.Write) (bool, string, error)
+
+	// SetNotesFunc mocks the SetNotes method.
+	SetNotesFunc func(ctx context.Context, key string, notes string, expectedVersion time.Time) (store.Entry, error)
 
 	// calls tracks calls to the methods.
 	calls struct {
@@ -71,6 +84,13 @@ type KVStoreMock struct {
 		}
 		// Get holds details about calls to the Get method.
 		Get []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Key is the key argument value.
+			Key string
+		}
+		// GetInfo holds details about calls to the GetInfo method.
+		GetInfo []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
 			// Key is the key argument value.
@@ -99,18 +119,29 @@ type KVStoreMock struct {
 			Ctx context.Context
 			// Key is the key argument value.
 			Key string
-			// Value is the value argument value.
-			Value []byte
-			// Format is the format argument value.
-			Format string
+			// W is the w argument value.
+			W store.Write
+		}
+		// SetNotes holds details about calls to the SetNotes method.
+		SetNotes []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Key is the key argument value.
+			Key string
+			// Notes is the notes argument value.
+			Notes string
+			// ExpectedVersion is the expectedVersion argument value.
+			ExpectedVersion time.Time
 		}
 	}
 	lockDelete         sync.RWMutex
 	lockGet            sync.RWMutex
+	lockGetInfo        sync.RWMutex
 	lockGetWithFormat  sync.RWMutex
 	lockList           sync.RWMutex
 	lockSecretsEnabled sync.RWMutex
 	lockSet            sync.RWMutex
+	lockSetNotes       sync.RWMutex
 }
 
 // Delete calls DeleteFunc.
@@ -182,6 +213,42 @@ func (mock *KVStoreMock) GetCalls() []struct {
 	mock.lockGet.RLock()
 	calls = mock.calls.Get
 	mock.lockGet.RUnlock()
+	return calls
+}
+
+// GetInfo calls GetInfoFunc.
+func (mock *KVStoreMock) GetInfo(ctx context.Context, key string) (store.KeyInfo, error) {
+	if mock.GetInfoFunc == nil {
+		panic("KVStoreMock.GetInfoFunc: method is nil but KVStore.GetInfo was just called")
+	}
+	callInfo := struct {
+		Ctx context.Context
+		Key string
+	}{
+		Ctx: ctx,
+		Key: key,
+	}
+	mock.lockGetInfo.Lock()
+	mock.calls.GetInfo = append(mock.calls.GetInfo, callInfo)
+	mock.lockGetInfo.Unlock()
+	return mock.GetInfoFunc(ctx, key)
+}
+
+// GetInfoCalls gets all the calls that were made to GetInfo.
+// Check the length with:
+//
+//	len(mockedKVStore.GetInfoCalls())
+func (mock *KVStoreMock) GetInfoCalls() []struct {
+	Ctx context.Context
+	Key string
+} {
+	var calls []struct {
+		Ctx context.Context
+		Key string
+	}
+	mock.lockGetInfo.RLock()
+	calls = mock.calls.GetInfo
+	mock.lockGetInfo.RUnlock()
 	return calls
 }
 
@@ -285,25 +352,23 @@ func (mock *KVStoreMock) SecretsEnabledCalls() []struct {
 }
 
 // Set calls SetFunc.
-func (mock *KVStoreMock) Set(ctx context.Context, key string, value []byte, format string) (bool, error) {
+func (mock *KVStoreMock) Set(ctx context.Context, key string, w store.Write) (bool, string, error) {
 	if mock.SetFunc == nil {
 		panic("KVStoreMock.SetFunc: method is nil but KVStore.Set was just called")
 	}
 	callInfo := struct {
-		Ctx    context.Context
-		Key    string
-		Value  []byte
-		Format string
+		Ctx context.Context
+		Key string
+		W   store.Write
 	}{
-		Ctx:    ctx,
-		Key:    key,
-		Value:  value,
-		Format: format,
+		Ctx: ctx,
+		Key: key,
+		W:   w,
 	}
 	mock.lockSet.Lock()
 	mock.calls.Set = append(mock.calls.Set, callInfo)
 	mock.lockSet.Unlock()
-	return mock.SetFunc(ctx, key, value, format)
+	return mock.SetFunc(ctx, key, w)
 }
 
 // SetCalls gets all the calls that were made to Set.
@@ -311,19 +376,61 @@ func (mock *KVStoreMock) Set(ctx context.Context, key string, value []byte, form
 //
 //	len(mockedKVStore.SetCalls())
 func (mock *KVStoreMock) SetCalls() []struct {
-	Ctx    context.Context
-	Key    string
-	Value  []byte
-	Format string
+	Ctx context.Context
+	Key string
+	W   store.Write
 } {
 	var calls []struct {
-		Ctx    context.Context
-		Key    string
-		Value  []byte
-		Format string
+		Ctx context.Context
+		Key string
+		W   store.Write
 	}
 	mock.lockSet.RLock()
 	calls = mock.calls.Set
 	mock.lockSet.RUnlock()
+	return calls
+}
+
+// SetNotes calls SetNotesFunc.
+func (mock *KVStoreMock) SetNotes(ctx context.Context, key string, notes string, expectedVersion time.Time) (store.Entry, error) {
+	if mock.SetNotesFunc == nil {
+		panic("KVStoreMock.SetNotesFunc: method is nil but KVStore.SetNotes was just called")
+	}
+	callInfo := struct {
+		Ctx             context.Context
+		Key             string
+		Notes           string
+		ExpectedVersion time.Time
+	}{
+		Ctx:             ctx,
+		Key:             key,
+		Notes:           notes,
+		ExpectedVersion: expectedVersion,
+	}
+	mock.lockSetNotes.Lock()
+	mock.calls.SetNotes = append(mock.calls.SetNotes, callInfo)
+	mock.lockSetNotes.Unlock()
+	return mock.SetNotesFunc(ctx, key, notes, expectedVersion)
+}
+
+// SetNotesCalls gets all the calls that were made to SetNotes.
+// Check the length with:
+//
+//	len(mockedKVStore.SetNotesCalls())
+func (mock *KVStoreMock) SetNotesCalls() []struct {
+	Ctx             context.Context
+	Key             string
+	Notes           string
+	ExpectedVersion time.Time
+} {
+	var calls []struct {
+		Ctx             context.Context
+		Key             string
+		Notes           string
+		ExpectedVersion time.Time
+	}
+	mock.lockSetNotes.RLock()
+	calls = mock.calls.SetNotes
+	mock.lockSetNotes.RUnlock()
 	return calls
 }

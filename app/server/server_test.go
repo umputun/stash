@@ -103,7 +103,7 @@ func TestServer_HandleGet_ContentType(t *testing.T) {
 func TestServer_HandleSet(t *testing.T) {
 	t.Run("set new key", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc:  func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 			ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		srv := newTestServer(t, st)
@@ -116,12 +116,12 @@ func TestServer_HandleSet(t *testing.T) {
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
 		assert.Equal(t, "newkey", st.SetCalls()[0].Key)
-		assert.Equal(t, []byte("newvalue"), st.SetCalls()[0].Value)
+		assert.Equal(t, []byte("newvalue"), st.SetCalls()[0].W.Value)
 	})
 
 	t.Run("update existing key", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return false, nil },
+			SetFunc:  func(context.Context, string, store.Write) (bool, string, error) { return false, "", nil },
 			ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		srv := newTestServer(t, st)
@@ -134,12 +134,12 @@ func TestServer_HandleSet(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
 		assert.Equal(t, "existing", st.SetCalls()[0].Key)
-		assert.Equal(t, []byte("updated"), st.SetCalls()[0].Value)
+		assert.Equal(t, []byte("updated"), st.SetCalls()[0].W.Value)
 	})
 
 	t.Run("set key with slashes", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc:  func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 			ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		srv := newTestServer(t, st)
@@ -152,12 +152,12 @@ func TestServer_HandleSet(t *testing.T) {
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
 		assert.Equal(t, "a/b/c", st.SetCalls()[0].Key)
-		assert.Equal(t, []byte("nested"), st.SetCalls()[0].Value)
+		assert.Equal(t, []byte("nested"), st.SetCalls()[0].W.Value)
 	})
 
 	t.Run("valid format via header", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc:  func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 			ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		srv := newTestServer(t, st)
@@ -170,12 +170,12 @@ func TestServer_HandleSet(t *testing.T) {
 
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
-		assert.Equal(t, "json", st.SetCalls()[0].Format)
+		assert.Equal(t, "json", st.SetCalls()[0].W.Format)
 	})
 
 	t.Run("valid format via query param", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc:  func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 			ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		srv := newTestServer(t, st)
@@ -187,12 +187,12 @@ func TestServer_HandleSet(t *testing.T) {
 
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
-		assert.Equal(t, "yaml", st.SetCalls()[0].Format)
+		assert.Equal(t, "yaml", st.SetCalls()[0].W.Format)
 	})
 
 	t.Run("invalid format defaults to text", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc:  func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 			ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		srv := newTestServer(t, st)
@@ -205,12 +205,12 @@ func TestServer_HandleSet(t *testing.T) {
 
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
-		assert.Equal(t, "text", st.SetCalls()[0].Format)
+		assert.Equal(t, "text", st.SetCalls()[0].W.Format)
 	})
 
 	t.Run("empty format defaults to text", func(t *testing.T) {
 		st := &mocks.KVStoreMock{
-			SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+			SetFunc:  func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 			ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		}
 		srv := newTestServer(t, st)
@@ -222,7 +222,7 @@ func TestServer_HandleSet(t *testing.T) {
 
 		assert.Equal(t, http.StatusCreated, rec.Code)
 		require.Len(t, st.SetCalls(), 1)
-		assert.Equal(t, "text", st.SetCalls()[0].Format)
+		assert.Equal(t, "text", st.SetCalls()[0].W.Format)
 	})
 }
 
@@ -292,7 +292,9 @@ func TestServer_HandleGet_InternalError(t *testing.T) {
 
 func TestServer_HandleSet_InternalError(t *testing.T) {
 	st := &mocks.KVStoreMock{
-		SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return false, errors.New("db error") },
+		SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
+			return false, "", errors.New("db error")
+		},
 		ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 	}
 	srv := newTestServer(t, st)
@@ -331,7 +333,7 @@ func TestServer_Handler_BaseURL(t *testing.T) {
 			}
 			return nil, "", store.ErrNotFound
 		},
-		SetFunc:  func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+		SetFunc:  func(context.Context, string, store.Write) (bool, string, error) { return true, "", nil },
 		ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 	}
 
@@ -405,7 +407,7 @@ func TestServer_Handler_BaseURL(t *testing.T) {
 
 func TestServer_CrossOriginProtection(t *testing.T) {
 	st := &mocks.KVStoreMock{
-		SetFunc:  func(_ context.Context, _ string, _ []byte, _ string) (bool, error) { return true, nil },
+		SetFunc:  func(_ context.Context, _ string, _ store.Write) (bool, string, error) { return true, "", nil },
 		ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
 		GetWithFormatFunc: func(_ context.Context, _ string) ([]byte, string, error) {
 			return nil, "", store.ErrNotFound
@@ -472,10 +474,10 @@ func TestServer_Run(t *testing.T) {
 	t.Run("returns only after an in-flight request finishes", func(t *testing.T) {
 		entered, release := make(chan struct{}), make(chan struct{})
 		st := &mocks.KVStoreMock{
-			SetFunc: func(context.Context, string, []byte, string) (bool, error) {
+			SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
 				close(entered)
 				<-release
-				return true, nil
+				return true, "", nil
 			},
 		}
 		addr := freeAddr(t)
@@ -534,6 +536,77 @@ func TestServer_Run(t *testing.T) {
 			require.Error(t, err)
 		case <-time.After(2 * time.Second):
 			t.Fatal("run did not return the bind error")
+		}
+	})
+}
+
+func TestServer_Notes(t *testing.T) {
+	newStore := func() *mocks.KVStoreMock {
+		return &mocks.KVStoreMock{
+			GetInfoFunc: func(_ context.Context, key string) (store.KeyInfo, error) {
+				return store.KeyInfo{Key: key, Notes: "rotate monthly"}, nil
+			},
+			SetNotesFunc: func(context.Context, string, string, time.Time) (store.Entry, error) {
+				return store.Entry{Value: []byte("v"), Format: "text"}, nil
+			},
+		}
+	}
+
+	t.Run("get and set without auth", func(t *testing.T) {
+		st := newStore()
+		srv := newTestServer(t, st)
+
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/notes/app/db", http.NoBody))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "rotate monthly", rec.Body.String())
+
+		rec = httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/notes/app/db", strings.NewReader("new note")))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, st.SetNotesCalls(), 1)
+		assert.Equal(t, "app/db", st.SetNotesCalls()[0].Key)
+		assert.Equal(t, "new note", st.SetNotesCalls()[0].Notes)
+	})
+
+	t.Run("token permissions apply to notes", func(t *testing.T) {
+		authSvc := testAuthService(t, `tokens:
+  - token: "readtoken"
+    permissions:
+      - prefix: "app/*"
+        access: r
+`)
+		tests := []struct {
+			name     string
+			method   string
+			path     string
+			token    string
+			wantCode int
+		}{
+			{name: "read allowed", method: http.MethodGet, path: "/notes/app/db", token: "readtoken", wantCode: http.StatusOK},
+			{name: "write denied", method: http.MethodPut, path: "/notes/app/db", token: "readtoken", wantCode: http.StatusForbidden},
+			{name: "other prefix denied", method: http.MethodGet, path: "/notes/db/host", token: "readtoken",
+				wantCode: http.StatusForbidden},
+			{name: "no token", method: http.MethodGet, path: "/notes/app/db", wantCode: http.StatusUnauthorized},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				st := newStore()
+				srv, err := New(Deps{Store: st, Validator: validator.NewService(), Auth: authSvc}, Config{
+					Address: ":8080", ReadTimeout: 5 * time.Second, Version: "test",
+				})
+				require.NoError(t, err)
+
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("note"))
+				if tc.token != "" {
+					req.Header.Set("Authorization", "Bearer "+tc.token)
+				}
+				rec := httptest.NewRecorder()
+				srv.routes().ServeHTTP(rec, req)
+
+				assert.Equal(t, tc.wantCode, rec.Code)
+				assert.Empty(t, st.SetNotesCalls())
+			})
 		}
 	})
 }
