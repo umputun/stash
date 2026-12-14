@@ -21,6 +21,7 @@ import (
 	"github.com/umputun/stash/app/server/sse"
 	"github.com/umputun/stash/app/store"
 	"github.com/umputun/stash/app/validator"
+	"github.com/umputun/stash/lib/stash"
 )
 
 var opts struct {
@@ -315,21 +316,8 @@ func runRestore(ctx context.Context) error {
 		return fmt.Errorf("failed to read keys from git: %w", readErr)
 	}
 
-	// unmarked plaintext secrets read fine without a key but the store refuses to write them,
-	// which would clear the database and then drop every secret
-	if encryptor == nil {
-		for key := range kvPairs {
-			if store.IsSecret(key) {
-				return fmt.Errorf("repository holds secret key %q, --secrets.key is required to restore it", key)
-			}
-		}
-	}
-
-	// a commit not written by stash can carry notes the store refuses, dropping that key after the clear
-	for key, kv := range kvPairs {
-		if !store.ValidNotes(kv.Notes) {
-			return fmt.Errorf("repository key %q has notes the store cannot hold: %w", key, store.ErrInvalidNotes)
-		}
+	if chkErr := checkRestorable(kvPairs, encryptor != nil); chkErr != nil {
+		return chkErr
 	}
 
 	// initialize database store
@@ -363,6 +351,30 @@ func runRestore(ctx context.Context) error {
 
 	log.Printf("[INFO] restored %d keys from revision %s", restored, opts.RestoreCmd.Rev)
 	fmt.Printf("restored %d keys from revision %s\n", restored, opts.RestoreCmd.Rev)
+	return nil
+}
+
+// checkRestorable refuses a restore with a pair the store would reject, since restore clears the
+// database first and would then drop that key.
+func checkRestorable(kvPairs map[string]git.KeyValue, secretsEnabled bool) error {
+	// unmarked plaintext secrets read fine without a key but the store refuses to write them
+	if !secretsEnabled {
+		for key := range kvPairs {
+			if store.IsSecret(key) {
+				return fmt.Errorf("repository holds secret key %q, --secrets.key is required to restore it", key)
+			}
+		}
+	}
+
+	// a commit not written by stash can carry notes or a ZK envelope the store refuses
+	for key, kv := range kvPairs {
+		if !store.ValidNotes(kv.Notes) {
+			return fmt.Errorf("repository key %q has notes the store cannot hold: %w", key, store.ErrInvalidNotes)
+		}
+		if store.IsSecret(key) && stash.IsZKEncrypted(kv.Value) && !stash.IsValidZKPayload(kv.Value) {
+			return fmt.Errorf("repository key %q holds a malformed ZK payload: %w", key, store.ErrInvalidZKPayload)
+		}
+	}
 	return nil
 }
 
