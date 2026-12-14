@@ -57,6 +57,7 @@ linters:
         - G118
         - G120
         - G124
+        - G125
         - G704
         - G705
     exhaustive:
