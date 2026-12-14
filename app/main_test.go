@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1013,6 +1014,80 @@ func TestRunRestore_InvalidNotesFailBeforeClearing(t *testing.T) {
 	val, err := st.Get(t.Context(), "keep/me")
 	require.NoError(t, err)
 	assert.Equal(t, "still-here", string(val))
+}
+
+func TestRunRestore_InvalidZKPayloadFailsBeforeClearing(t *testing.T) {
+	// pins restore clearing the database and then skipping a secret the store refused as a malformed ZK payload
+	tmpDir := t.TempDir()
+	gitPath := filepath.Join(tmpDir, ".history")
+	dbPath := filepath.Join(tmpDir, "test.db")
+	const masterKey = "restore-master-key-0123"
+
+	encryptor, err := store.NewCrypto([]byte(masterKey))
+	require.NoError(t, err)
+	gitStore, err := git.New(git.Config{Path: gitPath, Branch: "master", Encryptor: encryptor})
+	require.NoError(t, err)
+	require.NoError(t, gitStore.Commit(git.CommitRequest{Key: "app/secrets/zk", Value: []byte("$ZK$not-base64!!"),
+		Operation: "set", Author: git.DefaultAuthor()}))
+	headRef, err := gitStore.Head()
+	require.NoError(t, err)
+
+	existing, err := store.New(dbPath)
+	require.NoError(t, err)
+	_, _, err = existing.Set(t.Context(), "keep/me", store.Write{Value: []byte("still-here"), Format: "text"})
+	require.NoError(t, err)
+	require.NoError(t, existing.Close())
+
+	opts.DB = dbPath
+	opts.Git.Path = gitPath
+	opts.Git.Branch = "master"
+	opts.RestoreCmd.Rev = headRef
+	opts.Secrets.Key = masterKey
+	defer func() { opts.Secrets.Key = "" }()
+
+	err = runRestore(t.Context())
+	require.ErrorIs(t, err, store.ErrInvalidZKPayload)
+	assert.Contains(t, err.Error(), "app/secrets/zk")
+
+	st, err := store.New(dbPath)
+	require.NoError(t, err)
+	defer st.Close()
+	val, err := st.Get(t.Context(), "keep/me")
+	require.NoError(t, err)
+	assert.Equal(t, "still-here", string(val))
+}
+
+func TestCheckRestorable(t *testing.T) {
+	validZK := "$ZK$" + base64.StdEncoding.EncodeToString(make([]byte, 44))
+	shortZK := "$ZK$" + base64.StdEncoding.EncodeToString([]byte("short"))
+	tests := []struct {
+		name    string
+		pairs   map[string]git.KeyValue
+		secrets bool
+		wantErr string
+	}{
+		{name: "plain keys", pairs: map[string]git.KeyValue{"app/cfg": {Value: []byte("v"), Notes: "n"}}},
+		{name: "valid zk secret", pairs: map[string]git.KeyValue{"app/secrets/zk": {Value: []byte(validZK)}}, secrets: true},
+		{name: "malformed zk outside secrets", pairs: map[string]git.KeyValue{"app/cfg": {Value: []byte("$ZK$not-base64!!")}}},
+		{name: "secret without key", pairs: map[string]git.KeyValue{"app/secrets/db": {Value: []byte("v")}},
+			wantErr: "--secrets.key is required"},
+		{name: "invalid notes", pairs: map[string]git.KeyValue{"app/cfg": {Value: []byte("v"), Notes: "a\x00b"}},
+			wantErr: store.ErrInvalidNotes.Error()},
+		{name: "malformed zk secret", pairs: map[string]git.KeyValue{"app/secrets/zk": {Value: []byte("$ZK$not-base64!!")}},
+			secrets: true, wantErr: store.ErrInvalidZKPayload.Error()},
+		{name: "short zk secret", pairs: map[string]git.KeyValue{"app/secrets/zk": {Value: []byte(shortZK)}},
+			secrets: true, wantErr: store.ErrInvalidZKPayload.Error()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkRestorable(tc.pairs, tc.secrets)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }
 
 func TestRunRestore_InvalidRevision(t *testing.T) {
