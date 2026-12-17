@@ -302,6 +302,28 @@ func TestServer_KeyEndingInPingIsReadable(t *testing.T) {
 	}
 }
 
+func TestServer_AuditUsesMatchedRoute(t *testing.T) {
+	st := testSessionStore(t)
+	srv, err := New(Deps{Store: st, Validator: validator.NewService(), AuditStore: st},
+		Config{Address: ":8080", ReadTimeout: 5 * time.Second, Version: "test", AuditEnabled: true})
+	require.NoError(t, err)
+	h := srv.routes()
+
+	for _, r := range []struct{ method, path string }{{http.MethodPut, "/kv/subscribe/foo"}, {http.MethodGet, "/kv/history/foo"}} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(r.method, r.path, strings.NewReader("v")))
+		require.NotEqual(t, http.StatusNotFound, rec.Code, r.path)
+	}
+
+	entries, _, err := st.QueryAudit(context.Background(), store.AuditQuery{Limit: 10})
+	require.NoError(t, err)
+	keys := make([]string, 0, len(entries))
+	for _, e := range entries {
+		keys = append(keys, e.Key)
+	}
+	assert.ElementsMatch(t, []string{"subscribe/foo", "foo"}, keys)
+}
+
 func TestServer_HandleGet_InternalError(t *testing.T) {
 	st := &mocks.KVStoreMock{
 		GetWithFormatFunc: func(context.Context, string) ([]byte, string, error) { return nil, "", errors.New("db error") },

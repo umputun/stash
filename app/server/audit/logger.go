@@ -45,8 +45,9 @@ func (a *logger) middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// skip SSE subscription endpoints (long-lived streaming connections)
-		if strings.HasPrefix(path, "/kv/subscribe/") {
+		// skip SSE subscription endpoints (long-lived streaming connections). the matched route, not
+		// the path, tells a stream from a key named subscribe/..., which PUT, DELETE and an escaped GET reach
+		if strings.Contains(r.Pattern, "/subscribe/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -59,6 +60,9 @@ func (a *logger) middleware(next http.Handler) http.Handler {
 
 		// extract key from path
 		key := store.NormalizeKey(strings.TrimPrefix(path, "/kv/"))
+		if strings.Contains(r.Pattern, "/history/") {
+			key = store.NormalizeKey(r.PathValue("key")) // GET /kv/history/foo reads the history of foo
+		}
 
 		// wrap response to capture status and size
 		rc := newResponseCapture(w)
