@@ -259,6 +259,7 @@ func TestClient_Subscribe_KeysReachServerUnchanged(t *testing.T) {
 		{name: "exact key with trailing slash stays a prefix form", arg: "app/", want: "app/"},
 		{name: "prefix with trailing slashes", arg: "app//", want: "app/*", prefix: true},
 		{name: "leading slash trimmed", arg: "/app", want: "app"},
+		{name: "inner slashes collapsed", arg: "a//b", want: "a/b"},
 	}
 	for _, tt := range tbl {
 		t.Run(tt.name, func(t *testing.T) {

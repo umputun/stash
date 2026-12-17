@@ -72,7 +72,7 @@ func (c *Client) subscribe(ctx context.Context, path string) (*Subscription, err
 	// create cancellable context so Close() can terminate the connection
 	ctx, cancel := context.WithCancel(ctx)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.keyURL("/kv/subscribe/", path), http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.keyURL(http.MethodGet, "/kv/subscribe/", path), http.NoBody)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("create request: %w", err)

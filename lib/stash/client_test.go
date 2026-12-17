@@ -794,6 +794,26 @@ func TestClient_GetReservedPrefixKeys(t *testing.T) {
 	}
 }
 
+func TestClient_WritesKeepReservedSlash(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.RequestURI)
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(srv.URL, WithRetry(0, 0))
+	require.NoError(t, err)
+
+	_, err = c.Get(context.Background(), "history/foo")
+	require.NoError(t, err)
+	require.NoError(t, c.Set(context.Background(), "history/foo", "v"))
+	require.NoError(t, c.Delete(context.Background(), "subscribe/foo"))
+	assert.Equal(t, []string{"GET /kv/history%2Ffoo", "PUT /kv/history/foo", "DELETE /kv/subscribe/foo"}, got)
+}
+
 func TestClient_KeyURLShape(t *testing.T) {
 	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
@@ -803,6 +823,8 @@ func TestClient_KeyURLShape(t *testing.T) {
 		{name: "leading slash trimmed", base: "", key: "/app/config", wantPath: "/kv/app/config"},
 		{name: "repeated leading slashes trimmed", base: "", key: "//app", wantPath: "/kv/app"},
 		{name: "trailing slash kept", base: "", key: "app/", wantPath: "/kv/app/"},
+		{name: "inner slashes collapsed", base: "", key: "app//config", wantPath: "/kv/app/config"},
+		{name: "repeated trailing slashes collapsed to one", base: "", key: "app//", wantPath: "/kv/app/"},
 		{name: "base path prefix", base: "/stash", key: "app", wantPath: "/stash/kv/app"},
 		{name: "base query kept after key", base: "/stash?tenant=t", key: "app", wantPath: "/stash/kv/app", wantQuery: "tenant=t"},
 		{name: "base slash before query", base: "/stash/?tenant=t#frag", key: "a%41", wantPath: "/stash/kv/a%41", wantQuery: "tenant=t"},

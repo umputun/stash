@@ -440,21 +440,21 @@ func TestMiddleware(t *testing.T) {
 func TestMiddleware_UsesMatchedRoute(t *testing.T) {
 	tbl := []struct {
 		name, method, path string
-		wantLogged         bool
+		wantLogged, noSize bool
 		wantKey            string
 	}{
 		{name: "subscription stream skipped", method: http.MethodGet, path: "/kv/subscribe/foo"},
 		{name: "write to key under subscribe logged", method: http.MethodPut, path: "/kv/subscribe/foo", wantLogged: true, wantKey: "subscribe/foo"},
-		{name: "delete of key under subscribe logged", method: http.MethodDelete, path: "/kv/subscribe/foo", wantLogged: true, wantKey: "subscribe/foo"},
+		{name: "delete of key under subscribe logged", method: http.MethodDelete, path: "/kv/subscribe/foo", wantLogged: true, wantKey: "subscribe/foo", noSize: true},
 		{name: "escaped read of key under subscribe logged", method: http.MethodGet, path: "/kv/subscribe%2Ffoo", wantLogged: true, wantKey: "subscribe/foo"},
-		{name: "history read logs the key it reads", method: http.MethodGet, path: "/kv/history/foo", wantLogged: true, wantKey: "foo"},
+		{name: "history read logs the key it reads", method: http.MethodGet, path: "/kv/history/foo", wantLogged: true, wantKey: "foo", noSize: true},
 		{name: "escaped read of key under history logged", method: http.MethodGet, path: "/kv/history%2Ffoo", wantLogged: true, wantKey: "history/foo"},
 	}
 	for _, tt := range tbl {
 		t.Run(tt.name, func(t *testing.T) {
 			auditStore := &mocks.StoreMock{LogAuditFunc: func(context.Context, store.AuditEntry) error { return nil }}
 			mw := Middleware(auditStore, nil)
-			ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+			ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("body")) })
 			mux := http.NewServeMux()
 			for _, p := range []string{"GET /kv/history/{key...}", "GET /kv/subscribe/{key...}", "GET /kv/{key...}", "PUT /kv/{key...}", "DELETE /kv/{key...}"} {
 				mux.Handle(p, mw(ok))
@@ -467,7 +467,14 @@ func TestMiddleware_UsesMatchedRoute(t *testing.T) {
 				return
 			}
 			require.Len(t, auditStore.LogAuditCalls(), 1)
-			assert.Equal(t, tt.wantKey, auditStore.LogAuditCalls()[0].Entry.Key)
+			entry := auditStore.LogAuditCalls()[0].Entry
+			assert.Equal(t, tt.wantKey, entry.Key)
+			if tt.noSize {
+				assert.Nil(t, entry.ValueSize)
+				return
+			}
+			require.NotNil(t, entry.ValueSize)
+			assert.Equal(t, 4, *entry.ValueSize)
 		})
 	}
 }

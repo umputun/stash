@@ -60,7 +60,8 @@ func (a *logger) middleware(next http.Handler) http.Handler {
 
 		// extract key from path
 		key := store.NormalizeKey(strings.TrimPrefix(path, "/kv/"))
-		if strings.Contains(r.Pattern, "/history/") {
+		isHistory := strings.Contains(r.Pattern, "/history/")
+		if isHistory {
 			key = store.NormalizeKey(r.PathValue("key")) // a history request acts on the key after history/
 		}
 
@@ -70,6 +71,9 @@ func (a *logger) middleware(next http.Handler) http.Handler {
 
 		// log audit entry after handler completes
 		entry := a.buildEntry(r, rc, key)
+		if isHistory {
+			entry.ValueSize = nil // the response body is the revision list, not the key's value
+		}
 		if err := a.store.LogAudit(r.Context(), entry); err != nil {
 			log.Printf("[WARN] failed to log audit entry: %v", err)
 		}
