@@ -710,3 +710,41 @@ func TestClient_SetWithFormat_ZKEncryption(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"host":"localhost"}`, val, "decrypted value should match original")
 }
+
+func TestClient_KeysReachServerUnchanged(t *testing.T) {
+	keys := []string{"app/config", "a%41", "100%", "app%2Fconfig", "a/../b", "a/./b", "..", "a b", "a?b#c", "ключ/значение"}
+
+	var got string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /kv/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = r.PathValue("key")
+		_, _ = w.Write([]byte("v"))
+	})
+	mux.HandleFunc("PUT /kv/{key...}", func(w http.ResponseWriter, r *http.Request) { got = r.PathValue("key") })
+	mux.HandleFunc("DELETE /kv/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = r.PathValue("key")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, err := New(srv.URL, WithRetry(0, 0))
+	require.NoError(t, err)
+
+	for _, key := range keys {
+		t.Run(key, func(t *testing.T) {
+			got = ""
+			_, err := c.Get(context.Background(), key)
+			require.NoError(t, err)
+			assert.Equal(t, key, got, "get")
+
+			got = ""
+			require.NoError(t, c.Set(context.Background(), key, "v"))
+			assert.Equal(t, key, got, "set")
+
+			got = ""
+			require.NoError(t, c.Delete(context.Background(), key))
+			assert.Equal(t, key, got, "delete")
+		})
+	}
+}

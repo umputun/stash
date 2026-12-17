@@ -170,12 +170,7 @@ func (c *Client) GetBytes(ctx context.Context, key string) ([]byte, error) {
 		return nil, errors.New("key is required")
 	}
 
-	u, err := url.JoinPath(c.baseURL, "kv", key)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build URL: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.keyURL("/kv/", key), http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -241,11 +236,6 @@ func (c *Client) SetWithFormat(ctx context.Context, key, value string, format Fo
 		return errors.New("key is required")
 	}
 
-	u, err := url.JoinPath(c.baseURL, "kv", key)
-	if err != nil {
-		return fmt.Errorf("failed to build URL: %w", err)
-	}
-
 	// encrypt if ZK key is configured
 	body := value
 	if c.zkCrypto != nil {
@@ -256,7 +246,7 @@ func (c *Client) SetWithFormat(ctx context.Context, key, value string, format Fo
 		body = string(encrypted)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.keyURL("/kv/", key), strings.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -278,12 +268,7 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 		return errors.New("key is required")
 	}
 
-	u, err := url.JoinPath(c.baseURL, "kv", key)
-	if err != nil {
-		return fmt.Errorf("failed to build URL: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.keyURL("/kv/", key), http.NoBody)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -368,4 +353,19 @@ func (c *Client) checkResponse(resp *http.Response) error {
 	default:
 		return &ResponseError{StatusCode: resp.StatusCode}
 	}
+}
+
+// keyURL builds the url of key under route. each key segment is escaped on its own, so a literal
+// "%" or "%2F" in a key reaches the server unchanged, and "." and ".." segments are encoded so the
+// url parser and router do not resolve them into another key.
+func (c *Client) keyURL(route, key string) string {
+	segs := strings.Split(key, "/")
+	for i, seg := range segs {
+		if seg == "." || seg == ".." {
+			segs[i] = strings.ReplaceAll(seg, ".", "%2E")
+			continue
+		}
+		segs[i] = url.PathEscape(seg)
+	}
+	return c.baseURL + route + strings.Join(segs, "/")
 }
