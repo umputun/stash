@@ -272,6 +272,34 @@ func TestServer_Ping(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "pong", rec.Body.String())
+	assert.Equal(t, "text/plain", rec.Header().Get("Content-Type"))
+
+	req = httptest.NewRequest(http.MethodHead, "/ping", http.NoBody)
+	rec = httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestServer_KeyEndingInPingIsReadable(t *testing.T) {
+	var gotKey string
+	st := &mocks.KVStoreMock{
+		GetWithFormatFunc: func(_ context.Context, key string) ([]byte, string, error) {
+			gotKey = key
+			return []byte("value"), "text", nil
+		},
+	}
+	srv := newTestServer(t, st)
+
+	for _, path := range []string{"/kv/app/ping", "/kv/ping", "/kv/app/PING"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, http.NoBody)
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, "value", rec.Body.String())
+			assert.Equal(t, strings.TrimPrefix(path, "/kv/"), gotKey)
+		})
+	}
 }
 
 func TestServer_HandleGet_InternalError(t *testing.T) {
