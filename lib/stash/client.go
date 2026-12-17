@@ -355,11 +355,10 @@ func (c *Client) checkResponse(resp *http.Response) error {
 	}
 }
 
-// keyURL builds the url of key under route. each key segment is escaped on its own, so a literal
-// "%" or "%2F" in a key reaches the server unchanged, and "." and ".." segments are encoded so the
-// url parser and router do not resolve them into another key. leading slashes are dropped, since
-// "/kv//key" draws a redirect that turns a PUT or DELETE into a GET; a trailing slash stays, as the
-// server reads it as a prefix subscription. a query or fragment of the base url stays after the path.
+// keyURL builds the url of key under route, escaping each segment so "%" and "%2F" reach the server
+// as written; "." and ".." are encoded so nothing resolves them into another key. leading slashes are
+// dropped, as "/kv//key" draws a redirect and a 301 turns PUT or DELETE into GET; a trailing slash
+// stays, since the server reads it as a prefix subscription.
 func (c *Client) keyURL(route, key string) string {
 	base, suffix := c.baseURL, ""
 	if i := strings.IndexAny(base, "?#"); i >= 0 {
