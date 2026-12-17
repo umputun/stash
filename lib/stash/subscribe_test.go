@@ -245,7 +245,8 @@ func TestClient_Subscribe_KeysReachServerUnchanged(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	c, err := New(srv.URL)
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c, err := New(srv.URL, WithHTTPClient(noRedirect))
 	require.NoError(t, err)
 
 	tbl := []struct {
@@ -255,6 +256,9 @@ func TestClient_Subscribe_KeysReachServerUnchanged(t *testing.T) {
 		{name: "exact key with percent", arg: "a%41", want: "a%41"},
 		{name: "exact key with dot segment", arg: "a/../b", want: "a/../b"},
 		{name: "prefix keeps wildcard", arg: "app%2F", want: "app%2F/*", prefix: true},
+		{name: "exact key with trailing slash stays a prefix form", arg: "app/", want: "app/"},
+		{name: "prefix with trailing slashes", arg: "app//", want: "app/*", prefix: true},
+		{name: "leading slash trimmed", arg: "/app", want: "app"},
 	}
 	for _, tt := range tbl {
 		t.Run(tt.name, func(t *testing.T) {

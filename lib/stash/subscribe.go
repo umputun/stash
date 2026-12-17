@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/tmaxmax/go-sse"
@@ -56,7 +57,7 @@ func (c *Client) SubscribePrefix(ctx context.Context, prefix string) (*Subscript
 		return nil, errors.New("prefix is required")
 	}
 	// append /* for wildcard subscription
-	path := prefix + "/*"
+	path := strings.TrimRight(prefix, "/") + "/*"
 	return c.subscribe(ctx, path)
 }
 

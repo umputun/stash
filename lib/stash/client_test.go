@@ -748,3 +748,36 @@ func TestClient_KeysReachServerUnchanged(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_KeyURLShape(t *testing.T) {
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	tbl := []struct {
+		name, base, key, wantPath, wantQuery string
+	}{
+		{name: "leading slash trimmed", base: "", key: "/app/config", wantPath: "/kv/app/config"},
+		{name: "repeated leading slashes trimmed", base: "", key: "//app", wantPath: "/kv/app"},
+		{name: "trailing slash kept", base: "", key: "app/", wantPath: "/kv/app/"},
+		{name: "base path prefix", base: "/stash", key: "app", wantPath: "/stash/kv/app"},
+		{name: "base query kept after key", base: "/stash?tenant=t", key: "app", wantPath: "/stash/kv/app", wantQuery: "tenant=t"},
+		{name: "base slash before query", base: "/stash/?tenant=t#frag", key: "a%41", wantPath: "/stash/kv/a%41", wantQuery: "tenant=t"},
+	}
+	for _, tt := range tbl {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotPath, gotQuery, gotMethod string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod, gotPath, gotQuery = r.Method, r.URL.Path, r.URL.RawQuery
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+
+			c, err := New(srv.URL+tt.base, WithRetry(0, 0), WithHTTPClient(noRedirect))
+			require.NoError(t, err)
+
+			require.NoError(t, c.Delete(context.Background(), tt.key))
+			assert.Equal(t, http.MethodDelete, gotMethod)
+			assert.Equal(t, tt.wantPath, gotPath)
+			assert.Equal(t, tt.wantQuery, gotQuery)
+		})
+	}
+}
