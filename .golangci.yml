@@ -57,7 +57,6 @@ linters:
         - G118
         - G120
         - G124
-        - G125
         - G704
         - G705
     exhaustive:
@@ -146,6 +145,10 @@ linters:
           - gosec
         path: e2e/
         text: "G101: Potential hardcoded credentials"
+      - linters:
+          - gosec
+        path: ^lib/stash/(client|subscribe)\.go$
+        text: "G125:"
       - linters:
           - goconst
         text: "string `text` has"
