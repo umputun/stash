@@ -375,7 +375,7 @@ func (c *Client) keyURL(route, key string) string {
 	}
 	path := strings.Join(segs, "/")
 	if route == "/kv/" && (segs[0] == "history" || segs[0] == "subscribe") {
-		path = segs[0] + "%2F" + strings.Join(segs[1:], "/")
+		path = segs[0] + "%2F" + strings.TrimLeft(strings.Join(segs[1:], "/"), "/")
 	}
 	return base + route + path + suffix
 }

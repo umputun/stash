@@ -778,6 +778,8 @@ func TestClient_GetReservedPrefixKeys(t *testing.T) {
 		{key: "history", want: "history"},
 		{key: "subscribe", want: "subscribe"},
 		{key: "history/", want: "history"},
+		{key: "history//foo", want: "history/foo"},
+		{key: "subscribe///foo", want: "subscribe/foo"},
 		{key: "app/history/foo", want: "app/history/foo"},
 		{key: "historyx/foo", want: "historyx/foo"},
 	}

@@ -61,7 +61,7 @@ func (a *logger) middleware(next http.Handler) http.Handler {
 		// extract key from path
 		key := store.NormalizeKey(strings.TrimPrefix(path, "/kv/"))
 		if strings.Contains(r.Pattern, "/history/") {
-			key = store.NormalizeKey(r.PathValue("key")) // GET /kv/history/foo reads the history of foo
+			key = store.NormalizeKey(r.PathValue("key")) // a history request acts on the key after history/
 		}
 
 		// wrap response to capture status and size
