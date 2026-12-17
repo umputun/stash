@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -745,6 +746,48 @@ func TestClient_KeysReachServerUnchanged(t *testing.T) {
 			got = ""
 			require.NoError(t, c.Delete(context.Background(), key))
 			assert.Equal(t, key, got, "delete")
+		})
+	}
+}
+
+func TestClient_GetReservedPrefixKeys(t *testing.T) {
+	var got string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /kv/history/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = "history route: " + r.PathValue("key")
+		_, _ = w.Write([]byte("[]"))
+	})
+	mux.HandleFunc("GET /kv/subscribe/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = "subscribe route: " + r.PathValue("key")
+		_, _ = w.Write([]byte("stream"))
+	})
+	mux.HandleFunc("GET /kv/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = r.PathValue("key")
+		_, _ = w.Write([]byte("v"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c, err := New(srv.URL, WithRetry(0, 0), WithHTTPClient(noRedirect))
+	require.NoError(t, err)
+
+	tbl := []struct{ key, want string }{
+		{key: "history/foo", want: "history/foo"},
+		{key: "subscribe/foo/bar", want: "subscribe/foo/bar"},
+		{key: "history", want: "history"},
+		{key: "subscribe", want: "subscribe"},
+		{key: "history/", want: "history"},
+		{key: "app/history/foo", want: "app/history/foo"},
+		{key: "historyx/foo", want: "historyx/foo"},
+	}
+	for _, tt := range tbl {
+		t.Run(tt.key, func(t *testing.T) {
+			got = ""
+			val, err := c.Get(context.Background(), tt.key)
+			require.NoError(t, err)
+			assert.Equal(t, "v", val)
+			assert.Equal(t, tt.want, strings.TrimSuffix(got, "/"), "the server trims a trailing slash from keys")
 		})
 	}
 }

@@ -358,7 +358,8 @@ func (c *Client) checkResponse(resp *http.Response) error {
 // keyURL builds the url of key under route, escaping each segment so "%" and "%2F" reach the server
 // as written; "." and ".." are encoded so nothing resolves them into another key. leading slashes are
 // dropped, as "/kv//key" draws a redirect and a 301 turns PUT or DELETE into GET; a trailing slash
-// stays, since the server reads it as a prefix subscription.
+// stays, since the server reads it as a prefix subscription. under /kv/ the "/" after a leading
+// "history" or "subscribe" is sent as %2F, so a read reaches the key, not the history or stream route.
 func (c *Client) keyURL(route, key string) string {
 	base, suffix := c.baseURL, ""
 	if i := strings.IndexAny(base, "?#"); i >= 0 {
@@ -372,5 +373,9 @@ func (c *Client) keyURL(route, key string) string {
 		}
 		segs[i] = url.PathEscape(seg)
 	}
-	return base + route + strings.Join(segs, "/") + suffix
+	path := strings.Join(segs, "/")
+	if route == "/kv/" && (segs[0] == "history" || segs[0] == "subscribe") {
+		path = segs[0] + "%2F" + strings.Join(segs[1:], "/")
+	}
+	return base + route + path + suffix
 }
