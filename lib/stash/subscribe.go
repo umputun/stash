@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
+	"strings"
 	"time"
 
 	"github.com/tmaxmax/go-sse"
@@ -57,7 +57,7 @@ func (c *Client) SubscribePrefix(ctx context.Context, prefix string) (*Subscript
 		return nil, errors.New("prefix is required")
 	}
 	// append /* for wildcard subscription
-	path := prefix + "/*"
+	path := strings.TrimRight(prefix, "/") + "/*"
 	return c.subscribe(ctx, path)
 }
 
@@ -69,15 +69,10 @@ func (c *Client) SubscribeAll(ctx context.Context) (*Subscription, error) {
 
 // subscribe creates an SSE subscription for the given path.
 func (c *Client) subscribe(ctx context.Context, path string) (*Subscription, error) {
-	u, err := url.JoinPath(c.baseURL, "kv", "subscribe", path)
-	if err != nil {
-		return nil, fmt.Errorf("build URL: %w", err)
-	}
-
 	// create cancellable context so Close() can terminate the connection
 	ctx, cancel := context.WithCancel(ctx)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.keyURL(http.MethodGet, "/kv/subscribe/", path), http.NoBody)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("create request: %w", err)

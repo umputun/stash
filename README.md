@@ -717,6 +717,8 @@ curl http://localhost:8080/kv/mykey
 
 Returns the raw value with status 200, or 404 if key not found.
 
+`GET /kv/history/...` and `GET /kv/subscribe/...` are the history and subscription routes, so to read a key whose first segment is `history` or `subscribe`, send the slash after it as `%2F`: `curl http://localhost:8080/kv/history%2Fmykey`. The Go client does this itself; the other clients do not.
+
 ### Set value
 
 ```bash

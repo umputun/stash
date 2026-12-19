@@ -238,7 +238,6 @@ func (s *Server) routes() http.Handler {
 		rest.Trace,
 		rest.SizeLimit(s.bodySizeLimit()),
 		rest.AppInfo("stash", "umputun", s.Version),
-		rest.Ping,
 		http.NewCrossOriginProtection().Handler,
 	)
 
@@ -250,6 +249,11 @@ func (s *Server) routes() http.Handler {
 	}
 
 	// public routes (no auth required)
+	// an exact route, as rest.Ping answers any path ending in /ping and hides keys such as app/ping
+	router.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("pong"))
+	})
 	router.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(s.staticFS))))
 	if s.Auth != nil && s.Auth.Enabled() {
 		s.webHandler.RegisterAuth(router)

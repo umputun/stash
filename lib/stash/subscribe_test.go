@@ -229,3 +229,60 @@ func TestClient_Subscribe_CloseTerminatesConnection(t *testing.T) {
 		t.Fatal("errors channel not closed after Close()")
 	}
 }
+
+func TestClient_Subscribe_KeysReachServerUnchanged(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /kv/subscribe/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		data, _ := json.Marshal(Event{Key: r.PathValue("key"), Action: "update"})
+		_, _ = w.Write([]byte("event: change\ndata: " + string(data) + "\n\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c, err := New(srv.URL, WithHTTPClient(noRedirect))
+	require.NoError(t, err)
+
+	tbl := []struct {
+		name, arg, want string
+		prefix          bool
+	}{
+		{name: "exact key with percent", arg: "a%41", want: "a%41"},
+		{name: "exact key with dot segment", arg: "a/../b", want: "a/../b"},
+		{name: "prefix keeps wildcard", arg: "app%2F", want: "app%2F/*", prefix: true},
+		{name: "exact key with trailing slash stays a prefix form", arg: "app/", want: "app/"},
+		{name: "prefix with trailing slashes", arg: "app//", want: "app/*", prefix: true},
+		{name: "leading slash trimmed", arg: "/app", want: "app"},
+		{name: "inner slashes collapsed", arg: "a//b", want: "a/b"},
+	}
+	for _, tt := range tbl {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			var sub *Subscription
+			if tt.prefix {
+				sub, err = c.SubscribePrefix(ctx, tt.arg)
+			} else {
+				sub, err = c.Subscribe(ctx, tt.arg)
+			}
+			require.NoError(t, err)
+			defer sub.Close()
+
+			select {
+			case ev := <-sub.Events():
+				assert.Equal(t, tt.want, ev.Key)
+			case err := <-sub.Errors():
+				t.Fatalf("unexpected error: %v", err)
+			case <-ctx.Done():
+				t.Fatal("timeout waiting for event")
+			}
+		})
+	}
+}

@@ -170,12 +170,7 @@ func (c *Client) GetBytes(ctx context.Context, key string) ([]byte, error) {
 		return nil, errors.New("key is required")
 	}
 
-	u, err := url.JoinPath(c.baseURL, "kv", key)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build URL: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.keyURL(http.MethodGet, "/kv/", key), http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -241,11 +236,6 @@ func (c *Client) SetWithFormat(ctx context.Context, key, value string, format Fo
 		return errors.New("key is required")
 	}
 
-	u, err := url.JoinPath(c.baseURL, "kv", key)
-	if err != nil {
-		return fmt.Errorf("failed to build URL: %w", err)
-	}
-
 	// encrypt if ZK key is configured
 	body := value
 	if c.zkCrypto != nil {
@@ -256,7 +246,7 @@ func (c *Client) SetWithFormat(ctx context.Context, key, value string, format Fo
 		body = string(encrypted)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.keyURL(http.MethodPut, "/kv/", key), strings.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -278,12 +268,7 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 		return errors.New("key is required")
 	}
 
-	u, err := url.JoinPath(c.baseURL, "kv", key)
-	if err != nil {
-		return fmt.Errorf("failed to build URL: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.keyURL(http.MethodDelete, "/kv/", key), http.NoBody)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -368,4 +353,34 @@ func (c *Client) checkResponse(resp *http.Response) error {
 	default:
 		return &ResponseError{StatusCode: resp.StatusCode}
 	}
+}
+
+// keyURL builds the url of key under route for method, escaping each segment so "%" and "%2F" reach
+// the server as written; "." and ".." are encoded so nothing resolves them into another key. empty
+// segments are dropped, as "//" draws a redirect and a 301 turns PUT or DELETE into GET, except a
+// final one, since the server reads a trailing slash as a prefix subscription. a GET under /kv/
+// sends the "/" after a leading "history" or "subscribe" as %2F, so it reaches the key rather than
+// the history or stream route.
+func (c *Client) keyURL(method, route, key string) string {
+	base, suffix := c.baseURL, ""
+	if i := strings.IndexAny(base, "?#"); i >= 0 {
+		base, suffix = strings.TrimSuffix(base[:i], "/"), base[i:]
+	}
+	segs := strings.Split(key, "/")
+	esc := make([]string, 0, len(segs))
+	for i, seg := range segs {
+		switch {
+		case seg == "" && i < len(segs)-1:
+			continue
+		case seg == "." || seg == "..":
+			esc = append(esc, strings.ReplaceAll(seg, ".", "%2E"))
+		default:
+			esc = append(esc, url.PathEscape(seg))
+		}
+	}
+	path := strings.Join(esc, "/")
+	if method == http.MethodGet && route == "/kv/" && (esc[0] == "history" || esc[0] == "subscribe") {
+		path = esc[0] + "%2F" + strings.Join(esc[1:], "/")
+	}
+	return base + route + path + suffix
 }

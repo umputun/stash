@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -709,4 +710,141 @@ func TestClient_SetWithFormat_ZKEncryption(t *testing.T) {
 	val, err := c.Get(context.Background(), "config/db")
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"host":"localhost"}`, val, "decrypted value should match original")
+}
+
+func TestClient_KeysReachServerUnchanged(t *testing.T) {
+	keys := []string{"app/config", "a%41", "100%", "app%2Fconfig", "a/../b", "a/./b", "..", "a b", "a?b#c", "ключ/значение"}
+
+	var got string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /kv/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = r.PathValue("key")
+		_, _ = w.Write([]byte("v"))
+	})
+	mux.HandleFunc("PUT /kv/{key...}", func(w http.ResponseWriter, r *http.Request) { got = r.PathValue("key") })
+	mux.HandleFunc("DELETE /kv/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = r.PathValue("key")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, err := New(srv.URL, WithRetry(0, 0))
+	require.NoError(t, err)
+
+	for _, key := range keys {
+		t.Run(key, func(t *testing.T) {
+			got = ""
+			_, err := c.Get(context.Background(), key)
+			require.NoError(t, err)
+			assert.Equal(t, key, got, "get")
+
+			got = ""
+			require.NoError(t, c.Set(context.Background(), key, "v"))
+			assert.Equal(t, key, got, "set")
+
+			got = ""
+			require.NoError(t, c.Delete(context.Background(), key))
+			assert.Equal(t, key, got, "delete")
+		})
+	}
+}
+
+func TestClient_GetReservedPrefixKeys(t *testing.T) {
+	var got string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /kv/history/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = "history route: " + r.PathValue("key")
+		_, _ = w.Write([]byte("[]"))
+	})
+	mux.HandleFunc("GET /kv/subscribe/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = "subscribe route: " + r.PathValue("key")
+		_, _ = w.Write([]byte("stream"))
+	})
+	mux.HandleFunc("GET /kv/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		got = r.PathValue("key")
+		_, _ = w.Write([]byte("v"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c, err := New(srv.URL, WithRetry(0, 0), WithHTTPClient(noRedirect))
+	require.NoError(t, err)
+
+	tbl := []struct{ key, want string }{
+		{key: "history/foo", want: "history/foo"},
+		{key: "subscribe/foo/bar", want: "subscribe/foo/bar"},
+		{key: "history", want: "history"},
+		{key: "subscribe", want: "subscribe"},
+		{key: "history/", want: "history"},
+		{key: "history//foo", want: "history/foo"},
+		{key: "subscribe///foo", want: "subscribe/foo"},
+		{key: "app/history/foo", want: "app/history/foo"},
+		{key: "historyx/foo", want: "historyx/foo"},
+	}
+	for _, tt := range tbl {
+		t.Run(tt.key, func(t *testing.T) {
+			got = ""
+			val, err := c.Get(context.Background(), tt.key)
+			require.NoError(t, err)
+			assert.Equal(t, "v", val)
+			assert.Equal(t, tt.want, strings.TrimSuffix(got, "/"), "the server trims a trailing slash from keys")
+		})
+	}
+}
+
+func TestClient_WritesKeepReservedSlash(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.RequestURI)
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(srv.URL, WithRetry(0, 0))
+	require.NoError(t, err)
+
+	_, err = c.Get(context.Background(), "history/foo")
+	require.NoError(t, err)
+	require.NoError(t, c.Set(context.Background(), "history/foo", "v"))
+	require.NoError(t, c.Delete(context.Background(), "subscribe/foo"))
+	assert.Equal(t, []string{"GET /kv/history%2Ffoo", "PUT /kv/history/foo", "DELETE /kv/subscribe/foo"}, got)
+}
+
+func TestClient_KeyURLShape(t *testing.T) {
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	tbl := []struct {
+		name, base, key, wantPath, wantQuery string
+	}{
+		{name: "leading slash trimmed", base: "", key: "/app/config", wantPath: "/kv/app/config"},
+		{name: "repeated leading slashes trimmed", base: "", key: "//app", wantPath: "/kv/app"},
+		{name: "trailing slash kept", base: "", key: "app/", wantPath: "/kv/app/"},
+		{name: "inner slashes collapsed", base: "", key: "app//config", wantPath: "/kv/app/config"},
+		{name: "repeated trailing slashes collapsed to one", base: "", key: "app//", wantPath: "/kv/app/"},
+		{name: "base path prefix", base: "/stash", key: "app", wantPath: "/stash/kv/app"},
+		{name: "base query kept after key", base: "/stash?tenant=t", key: "app", wantPath: "/stash/kv/app", wantQuery: "tenant=t"},
+		{name: "base slash before query", base: "/stash/?tenant=t#frag", key: "a%41", wantPath: "/stash/kv/a%41", wantQuery: "tenant=t"},
+	}
+	for _, tt := range tbl {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotPath, gotQuery, gotMethod string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod, gotPath, gotQuery = r.Method, r.URL.Path, r.URL.RawQuery
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+
+			c, err := New(srv.URL+tt.base, WithRetry(0, 0), WithHTTPClient(noRedirect))
+			require.NoError(t, err)
+
+			require.NoError(t, c.Delete(context.Background(), tt.key))
+			assert.Equal(t, http.MethodDelete, gotMethod)
+			assert.Equal(t, tt.wantPath, gotPath)
+			assert.Equal(t, tt.wantQuery, gotQuery)
+		})
+	}
 }
