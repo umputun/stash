@@ -33,9 +33,10 @@ func (a *logger) middleware(next http.Handler) http.Handler {
 		if strings.HasPrefix(path, "/notes/") {
 			rc := newResponseCapture(w)
 			next.ServeHTTP(rc, r)
+			r = detached(r)
 			entry := a.buildEntry(r, rc, store.NormalizeKey(r.PathValue("key")))
 			entry.ValueSize = nil // the response body is the notes, not the key's value
-			if err := a.store.LogAudit(context.WithoutCancel(r.Context()), entry); err != nil {
+			if err := a.store.LogAudit(r.Context(), entry); err != nil {
 				log.Printf("[WARN] failed to log audit entry: %v", err)
 			}
 			return
@@ -75,7 +76,7 @@ func (a *logger) middleware(next http.Handler) http.Handler {
 		rc := newResponseCapture(w)
 		next.ServeHTTP(rc, r)
 
-		// log audit entry after handler completes
+		r = detached(r)
 		entry := a.buildEntry(r, rc, key)
 		switch {
 		case strings.Contains(r.Pattern, "/history/"):
@@ -83,11 +84,16 @@ func (a *logger) middleware(next http.Handler) http.Handler {
 		case reqBody != nil && entry.ValueSize != nil:
 			entry.ValueSize = &reqBody.n
 		}
-		// the write is already committed, so a client that disconnects must not drop its audit entry
-		if err := a.store.LogAudit(context.WithoutCancel(r.Context()), entry); err != nil {
+		if err := a.store.LogAudit(r.Context(), entry); err != nil {
 			log.Printf("[WARN] failed to log audit entry: %v", err)
 		}
 	})
+}
+
+// detached returns the request with a context a client disconnect cannot cancel, so the session
+// lookup behind the actor and the audit insert still run after the client goes away.
+func detached(r *http.Request) *http.Request {
+	return r.WithContext(context.WithoutCancel(r.Context()))
 }
 
 // buildEntry creates an audit entry from request and response data.
@@ -177,7 +183,7 @@ type countingBody struct {
 	n int
 }
 
-// Read reads from the wrapped body and adds the bytes read to the count.
+// Read counts the bytes read from the wrapped body.
 func (b *countingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	b.n += n

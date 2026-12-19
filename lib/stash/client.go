@@ -356,10 +356,9 @@ func (c *Client) checkResponse(resp *http.Response) error {
 	}
 }
 
-// normalizeBaseURL collapses repeated slashes in the base path and drops a trailing one, working on
-// the escaped path so encoded separators stay as written. the result is ASCII-escaped, so the
-// escapes keyURL adds survive request parsing; a non-ASCII path would make Go rebuild the path
-// from its decoded form and lose them.
+// normalizeBaseURL collapses repeated slashes in the base path and drops a trailing one. the path is
+// stored ASCII-escaped: Go rebuilds a non-ASCII RawPath from the decoded path, which would drop the
+// escapes keyURL adds.
 func normalizeBaseURL(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {

@@ -1250,6 +1250,26 @@ tokens:
 		assert.Equal(t, []string{"public/key1"}, filtered)
 	})
 
+	t.Run("known token matching no key wins over session", func(t *testing.T) {
+		token, err := svc.CreateSession(t.Context(), "admin")
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodGet, "/kv/", http.NoBody)
+		req.Header.Set("X-Auth-Token", "limited-token")
+		req.AddCookie(&http.Cookie{Name: "stash-auth", Value: token})
+		filtered := svc.FilterKeysForRequest(req, []string{"private/key2"})
+		assert.Equal(t, []string{}, filtered)
+	})
+
+	t.Run("unknown token falls back to session", func(t *testing.T) {
+		token, err := svc.CreateSession(t.Context(), "admin")
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodGet, "/kv/", http.NoBody)
+		req.Header.Set("X-Auth-Token", "no-such-token")
+		req.AddCookie(&http.Cookie{Name: "stash-auth", Value: token})
+		filtered := svc.FilterKeysForRequest(req, []string{"private/key2"})
+		assert.Equal(t, []string{"private/key2"}, filtered)
+	})
+
 	t.Run("public access", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/kv/", http.NoBody)
 		filtered := svc.FilterKeysForRequest(req, keys)

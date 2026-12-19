@@ -63,8 +63,6 @@ func (s *Service) TokenMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// a known API token (X-Auth-Token or Bearer) wins over a session cookie, the order
-		// GetRequestActor, IsRequestAdmin and FilterKeysForRequest resolve the caller in
 		if token := ExtractToken(r); token != "" && s.hasTokenACL(token) {
 			if !principalOnly && !s.checkPermission(token, key, needWrite) {
 				log.Printf("[INFO] token %q denied %s access to key %q", MaskToken(token), r.Method, key)

@@ -872,6 +872,20 @@ func TestClient_UnicodeBaseKeepsKeyEscapes(t *testing.T) {
 	assert.Equal(t, []string{"DELETE /caf%C3%A9/kv/a/%2E%2E/b", "GET /caf%C3%A9/kv/history%2Ffoo"}, got)
 }
 
+func TestClient_EncodedSlashInBaseKept(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got = r.URL.EscapedPath()
+	}))
+	defer srv.Close()
+
+	c, err := New(srv.URL+"/t%2Fa//", WithRetry(0, 0))
+	require.NoError(t, err)
+	_, err = c.Get(context.Background(), "app")
+	require.NoError(t, err)
+	assert.Equal(t, "/t%2Fa/kv/app", got)
+}
+
 func TestNew_InvalidBaseURL(t *testing.T) {
 	_, err := New("http://host:port/")
 	require.Error(t, err)

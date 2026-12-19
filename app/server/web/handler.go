@@ -759,6 +759,8 @@ func (h *Handler) logAudit(r *http.Request, key string, action enum.AuditAction,
 	if h.Audit == nil {
 		return
 	}
+	// a client disconnect must not fail the actor lookup or the audit insert
+	r = r.WithContext(context.WithoutCancel(r.Context()))
 
 	username := h.getCurrentUser(r)
 	actorType := enum.ActorTypePublic

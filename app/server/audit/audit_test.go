@@ -497,22 +497,35 @@ func TestMiddleware_UsesMatchedRoute(t *testing.T) {
 }
 
 func TestMiddleware_LogsAfterRequestCanceled(t *testing.T) {
-	var logCtxErr error
-	auditStore := &mocks.StoreMock{LogAuditFunc: func(ctx context.Context, _ store.AuditEntry) error {
-		logCtxErr = ctx.Err()
-		return nil
-	}}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	handler := Middleware(auditStore, nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		cancel()
-		w.WriteHeader(http.StatusOK)
-	}))
+	for _, path := range []string{"/kv/app/config", "/notes/app/config"} {
+		t.Run(path, func(t *testing.T) {
+			var logCtxErr error
+			auditStore := &mocks.StoreMock{LogAuditFunc: func(ctx context.Context, _ store.AuditEntry) error {
+				logCtxErr = ctx.Err()
+				return nil
+			}}
+			auth := &mocks.AuthMock{GetRequestActorFunc: func(r *http.Request) (string, string) {
+				if r.Context().Err() != nil {
+					return "public", ""
+				}
+				return "user", "alice"
+			}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			handler := Middleware(auditStore, auth)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				cancel()
+				w.WriteHeader(http.StatusOK)
+			}))
 
-	req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/kv/app/config", strings.NewReader("v"))
-	req.SetPathValue("key", "app/config")
-	handler.ServeHTTP(httptest.NewRecorder(), req)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPut, path, strings.NewReader("v"))
+			req.SetPathValue("key", "app/config")
+			handler.ServeHTTP(httptest.NewRecorder(), req)
 
-	require.Len(t, auditStore.LogAuditCalls(), 1)
-	assert.NoError(t, logCtxErr)
+			require.Len(t, auditStore.LogAuditCalls(), 1)
+			require.NoError(t, logCtxErr)
+			entry := auditStore.LogAuditCalls()[0].Entry
+			assert.Equal(t, "alice", entry.Actor)
+			assert.Equal(t, enum.ActorTypeUser, entry.ActorType)
+		})
+	}
 }
