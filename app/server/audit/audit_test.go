@@ -2,8 +2,10 @@ package audit
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -122,6 +124,7 @@ func TestMiddleware(t *testing.T) {
 		}))
 
 		req := httptest.NewRequest(http.MethodGet, "/kv/app/config", http.NoBody)
+		req.SetPathValue("key", "app/config")
 		req.AddCookie(&http.Cookie{Name: "stash-auth", Value: "test-session"})
 		rec := httptest.NewRecorder()
 
@@ -159,6 +162,7 @@ func TestMiddleware(t *testing.T) {
 		}))
 
 		req := httptest.NewRequest(http.MethodPut, "/kv/app/config", http.NoBody)
+		req.SetPathValue("key", "app/config")
 		req.Header.Set("Authorization", "Bearer mytoken12345")
 		rec := httptest.NewRecorder()
 
@@ -188,8 +192,9 @@ func TestMiddleware(t *testing.T) {
 					_, _ = w.Write([]byte("note text"))
 				}))
 
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, httptest.NewRequest(tc.method, "/notes/app/config", http.NoBody))
+				req := httptest.NewRequest(tc.method, "/notes/app/config", http.NoBody)
+				req.SetPathValue("key", "app/config")
+				handler.ServeHTTP(httptest.NewRecorder(), req)
 
 				require.Len(t, auditStore.LogAuditCalls(), 1)
 				entry := auditStore.LogAuditCalls()[0].Entry
@@ -240,12 +245,12 @@ func TestMiddleware(t *testing.T) {
 
 		middleware := Middleware(auditStore, nil)
 
-		handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte("new value"))
 		}))
 
-		req := httptest.NewRequest(http.MethodPut, "/kv/new/key", http.NoBody)
+		req := httptest.NewRequest(http.MethodPut, "/kv/new/key", strings.NewReader("new value"))
 		rec := httptest.NewRecorder()
 
 		handler.ServeHTTP(rec, req)
@@ -371,6 +376,7 @@ func TestMiddleware(t *testing.T) {
 		}))
 
 		req := httptest.NewRequest(http.MethodGet, "/kv//app///config/", http.NoBody)
+		req.SetPathValue("key", "/app///config/")
 		rec := httptest.NewRecorder()
 
 		handler.ServeHTTP(rec, req)
@@ -445,6 +451,7 @@ func TestMiddleware_UsesMatchedRoute(t *testing.T) {
 	}{
 		{name: "subscription stream skipped", method: http.MethodGet, path: "/kv/subscribe/foo"},
 		{name: "write to key under subscribe logged", method: http.MethodPut, path: "/kv/subscribe/foo", wantLogged: true, wantKey: "subscribe/foo"},
+		{name: "history write logs the full key", method: http.MethodPut, path: "/kv/history/foo", wantLogged: true, wantKey: "history/foo"},
 		{name: "delete of key under subscribe logged", method: http.MethodDelete, path: "/kv/subscribe/foo", wantLogged: true, wantKey: "subscribe/foo", noSize: true},
 		{name: "escaped read of key under subscribe logged", method: http.MethodGet, path: "/kv/subscribe%2Ffoo", wantLogged: true, wantKey: "subscribe/foo"},
 		{name: "history read logs the key it reads", method: http.MethodGet, path: "/kv/history/foo", wantLogged: true, wantKey: "foo", noSize: true},
@@ -454,13 +461,23 @@ func TestMiddleware_UsesMatchedRoute(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			auditStore := &mocks.StoreMock{LogAuditFunc: func(context.Context, store.AuditEntry) error { return nil }}
 			mw := Middleware(auditStore, nil)
-			ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("body")) })
+			ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					_, _ = io.ReadAll(r.Body)
+					return
+				}
+				_, _ = w.Write([]byte("body"))
+			})
 			mux := http.NewServeMux()
 			for _, p := range []string{"GET /kv/history/{key...}", "GET /kv/subscribe/{key...}", "GET /kv/{key...}", "PUT /kv/{key...}", "DELETE /kv/{key...}"} {
 				mux.Handle(p, mw(ok))
 			}
 
-			mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(tt.method, tt.path, http.NoBody))
+			body := io.Reader(http.NoBody)
+			if tt.method == http.MethodPut {
+				body = strings.NewReader("valu")
+			}
+			mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(tt.method, tt.path, body))
 
 			if !tt.wantLogged {
 				assert.Empty(t, auditStore.LogAuditCalls())
@@ -477,4 +494,25 @@ func TestMiddleware_UsesMatchedRoute(t *testing.T) {
 			assert.Equal(t, 4, *entry.ValueSize)
 		})
 	}
+}
+
+func TestMiddleware_LogsAfterRequestCanceled(t *testing.T) {
+	var logCtxErr error
+	auditStore := &mocks.StoreMock{LogAuditFunc: func(ctx context.Context, _ store.AuditEntry) error {
+		logCtxErr = ctx.Err()
+		return nil
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handler := Middleware(auditStore, nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cancel()
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/kv/app/config", strings.NewReader("v"))
+	req.SetPathValue("key", "app/config")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	require.Len(t, auditStore.LogAuditCalls(), 1)
+	assert.NoError(t, logCtxErr)
 }

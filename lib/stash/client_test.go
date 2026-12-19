@@ -828,6 +828,9 @@ func TestClient_KeyURLShape(t *testing.T) {
 		{name: "base path prefix", base: "/stash", key: "app", wantPath: "/stash/kv/app"},
 		{name: "base query kept after key", base: "/stash?tenant=t", key: "app", wantPath: "/stash/kv/app", wantQuery: "tenant=t"},
 		{name: "base slash before query", base: "/stash/?tenant=t#frag", key: "a%41", wantPath: "/stash/kv/a%41", wantQuery: "tenant=t"},
+		{name: "doubled base slash collapsed", base: "//", key: "app", wantPath: "/kv/app"},
+		{name: "doubled slashes in base path collapsed", base: "//stash//", key: "app", wantPath: "/stash/kv/app"},
+		{name: "slash ending a query value kept", base: "/stash?tenant=team/", key: "app", wantPath: "/stash/kv/app", wantQuery: "tenant=team/"},
 	}
 	for _, tt := range tbl {
 		t.Run(tt.name, func(t *testing.T) {
@@ -847,4 +850,30 @@ func TestClient_KeyURLShape(t *testing.T) {
 			assert.Equal(t, tt.wantQuery, gotQuery)
 		})
 	}
+}
+
+func TestClient_UnicodeBaseKeepsKeyEscapes(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.EscapedPath())
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c, err := New(srv.URL+"/café", WithRetry(0, 0), WithHTTPClient(noRedirect))
+	require.NoError(t, err)
+
+	require.NoError(t, c.Delete(context.Background(), "a/../b"))
+	_, err = c.Get(context.Background(), "history/foo")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"DELETE /caf%C3%A9/kv/a/%2E%2E/b", "GET /caf%C3%A9/kv/history%2Ffoo"}, got)
+}
+
+func TestNew_InvalidBaseURL(t *testing.T) {
+	_, err := New("http://host:port/")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid base URL")
 }

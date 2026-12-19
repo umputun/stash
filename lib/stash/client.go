@@ -101,8 +101,10 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 		return nil, errors.New("base URL is required")
 	}
 
-	// normalize base URL
-	baseURL = strings.TrimSuffix(baseURL, "/")
+	baseURL, err := normalizeBaseURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &clientConfig{
 		timeout:    defaultTimeout,
@@ -132,7 +134,6 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 	// initialize ZK encryption if passphrase provided
 	var zk *ZKCrypto
 	if cfg.zkPassphrase != "" {
-		var err error
 		zk, err = NewZKCrypto([]byte(cfg.zkPassphrase))
 		if err != nil {
 			return nil, fmt.Errorf("invalid ZK passphrase: %w", err)
@@ -353,6 +354,27 @@ func (c *Client) checkResponse(resp *http.Response) error {
 	default:
 		return &ResponseError{StatusCode: resp.StatusCode}
 	}
+}
+
+// normalizeBaseURL collapses repeated slashes in the base path and drops a trailing one, working on
+// the escaped path so encoded separators stay as written. the result is ASCII-escaped, so the
+// escapes keyURL adds survive request parsing; a non-ASCII path would make Go rebuild the path
+// from its decoded form and lose them.
+func normalizeBaseURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid base URL: %w", err)
+	}
+	p := u.EscapedPath()
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
+	p = strings.TrimSuffix(p, "/")
+	if u.Path, err = url.PathUnescape(p); err != nil {
+		return "", fmt.Errorf("invalid base URL path: %w", err)
+	}
+	u.RawPath = p
+	return u.String(), nil
 }
 
 // keyURL builds the url of key under route for method, escaping each segment so "%" and "%2F" reach
