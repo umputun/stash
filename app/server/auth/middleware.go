@@ -43,6 +43,7 @@ func (s *Service) SessionMiddleware(loginURL string) func(http.Handler) http.Han
 // Accepts X-Auth-Token header or Authorization: Bearer <token>. Used for API routes.
 // Returns 401/403 if not authorized.
 // Public access (token="*") is checked first and allows unauthenticated requests.
+// A known token takes precedence over a session cookie sent with it.
 // List and subscribe routes only require a valid principal; their handlers filter per key.
 // The middleware must be mounted on the kv and notes route groups so the matched pattern and
 // path values are available.
@@ -62,6 +63,16 @@ func (s *Service) TokenMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
+		if token := ExtractToken(r); token != "" && s.hasTokenACL(token) {
+			if !principalOnly && !s.checkPermission(token, key, needWrite) {
+				log.Printf("[INFO] token %q denied %s access to key %q", MaskToken(token), r.Method, key)
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		// also accept session cookie for API (allows UI to call API)
 		if allowed, handled := s.checkSessionAuth(r, key, needWrite, principalOnly, w); handled {
 			if !allowed {
@@ -71,31 +82,7 @@ func (s *Service) TokenMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// check API token (X-Auth-Token or Bearer)
-		token := ExtractToken(r)
-		if token == "" {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-
-		// check if token exists
-		if _, ok := s.getTokenACL(token); !ok {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-
-		if principalOnly {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		if !s.checkPermission(token, key, needWrite) {
-			log.Printf("[INFO] token %q denied %s access to key %q", MaskToken(token), r.Method, key)
-			http.Error(w, "Forbidden", http.StatusForbidden)
-			return
-		}
-
-		next.ServeHTTP(w, r)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 	})
 }
 

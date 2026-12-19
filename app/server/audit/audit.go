@@ -81,6 +81,7 @@ func (rc *responseCapture) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 // Middleware creates middleware that logs audit entries after handler completes.
 // This is a convenience function that creates a logger and returns its middleware.
+// It must be mounted on the kv and notes route groups, as it takes the key from the matched route.
 func Middleware(auditStore Store, authProvider Auth) func(http.Handler) http.Handler {
 	l := newLogger(auditStore, authProvider)
 	return l.middleware

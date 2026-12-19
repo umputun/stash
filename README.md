@@ -306,6 +306,8 @@ curl -H "X-Auth-Token: a4f8d9e2-7c3b-4a1f-9e2d-8c7b6a5f4e3d" \
      http://localhost:8080/kv/app1/config
 ```
 
+A request that carries both a known token and a session cookie is authorized, audited and attributed as the token.
+
 **Warning**: Do not use simple names like "admin" or "monitoring" as tokens - they are easy to guess.
 
 ### Prefix Matching
@@ -717,7 +719,7 @@ curl http://localhost:8080/kv/mykey
 
 Returns the raw value with status 200, or 404 if key not found.
 
-`GET /kv/history/...` and `GET /kv/subscribe/...` are the history and subscription routes, so to read a key whose first segment is `history` or `subscribe`, send the slash after it as `%2F`: `curl http://localhost:8080/kv/history%2Fmykey`. The Go client does this itself; the other clients do not.
+`GET /kv/history/...` and `GET /kv/subscribe/...` are the history and subscription routes, so to read a key whose first segment is `history` or `subscribe`, send the slash after it as `%2F`: `curl http://localhost:8080/kv/history%2Fmykey`. A key named exactly `history` or `subscribe` takes a trailing `%2F`: `curl http://localhost:8080/kv/history%2F`. A proxy in front of stash must pass `%2F` through unchanged for these reads. The Go client does this itself; the other clients do not.
 
 ### Set value
 

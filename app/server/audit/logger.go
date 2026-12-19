@@ -1,6 +1,8 @@
 package audit
 
 import (
+	"context"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -28,10 +30,11 @@ func newLogger(auditStore Store, authSvc Auth) *logger {
 func (a *logger) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		if notesKey, ok := strings.CutPrefix(path, "/notes/"); ok {
+		if strings.HasPrefix(path, "/notes/") {
 			rc := newResponseCapture(w)
 			next.ServeHTTP(rc, r)
-			entry := a.buildEntry(r, rc, store.NormalizeKey(notesKey))
+			r = detached(r)
+			entry := a.buildEntry(r, rc, store.NormalizeKey(r.PathValue("key")))
 			entry.ValueSize = nil // the response body is the notes, not the key's value
 			if err := a.store.LogAudit(r.Context(), entry); err != nil {
 				log.Printf("[WARN] failed to log audit entry: %v", err)
@@ -58,26 +61,39 @@ func (a *logger) middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// extract key from path
-		key := store.NormalizeKey(strings.TrimPrefix(path, "/kv/"))
-		isHistory := strings.Contains(r.Pattern, "/history/")
-		if isHistory {
-			key = store.NormalizeKey(r.PathValue("key")) // a history request acts on the key after history/
+		// the key the matched route acts on, as the token middleware checks it: a history read acts on
+		// the key after history/
+		key := store.NormalizeKey(r.PathValue("key"))
+
+		// a write's value is the request body; the API answers it with no body
+		var reqBody *countingBody
+		if r.Method == http.MethodPut {
+			reqBody = &countingBody{ReadCloser: r.Body}
+			r.Body = reqBody
 		}
 
 		// wrap response to capture status and size
 		rc := newResponseCapture(w)
 		next.ServeHTTP(rc, r)
 
-		// log audit entry after handler completes
+		r = detached(r)
 		entry := a.buildEntry(r, rc, key)
-		if isHistory {
+		switch {
+		case strings.Contains(r.Pattern, "/history/"):
 			entry.ValueSize = nil // the response body is the revision list, not the key's value
+		case reqBody != nil && entry.ValueSize != nil:
+			entry.ValueSize = &reqBody.n
 		}
 		if err := a.store.LogAudit(r.Context(), entry); err != nil {
 			log.Printf("[WARN] failed to log audit entry: %v", err)
 		}
 	})
+}
+
+// detached returns the request with a context a client disconnect cannot cancel, so the session
+// lookup behind the actor and the audit insert still run after the client goes away.
+func detached(r *http.Request) *http.Request {
+	return r.WithContext(context.WithoutCancel(r.Context()))
 }
 
 // buildEntry creates an audit entry from request and response data.
@@ -159,4 +175,17 @@ func (a *logger) mapStatus(status int) enum.AuditResult {
 	default:
 		return enum.AuditResultNotFound
 	}
+}
+
+// countingBody counts the bytes a handler reads from the request body.
+type countingBody struct {
+	io.ReadCloser
+	n int
+}
+
+// Read counts the bytes read from the wrapped body.
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.n += n
+	return n, err //nolint:wrapcheck // readers compare io.EOF by identity, so it must pass through as is
 }

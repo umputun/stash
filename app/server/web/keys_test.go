@@ -1185,6 +1185,49 @@ func newTestHandlerWithAll(t *testing.T, st KVStore, val Validator, auth AuthPro
 	return h
 }
 
+func TestHandler_AuditLogAfterRequestCanceled(t *testing.T) {
+	var logCtxErr error
+	auditLogger := &mocks.AuditLoggerMock{LogAuditFunc: func(ctx context.Context, _ store.AuditEntry) error {
+		logCtxErr = ctx.Err()
+		return nil
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st := &mocks.KVStoreMock{
+		SecretsEnabledFunc: func() bool { return false },
+		ListFunc:           func(context.Context, enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
+		GetWithFormatFunc:  func(context.Context, string) ([]byte, string, error) { return nil, "", store.ErrNotFound },
+		SetFunc: func(context.Context, string, store.Write) (bool, string, error) {
+			cancel()
+			return true, "", nil
+		},
+	}
+	auth := &mocks.AuthProviderMock{
+		EnabledFunc: func() bool { return true },
+		GetSessionUserFunc: func(ctx context.Context, _ string) (string, bool) {
+			if ctx.Err() != nil {
+				return "", false
+			}
+			return "alice", true
+		},
+		CheckUserPermissionFunc: func(string, string, bool) bool { return true },
+		UserCanWriteFunc:        func(string) bool { return true },
+		FilterUserKeysFunc:      func(_ string, keys []string) []string { return keys },
+	}
+	h, err := New(Deps{Store: st, Auth: auth, Validator: defaultValidatorMock(), Audit: auditLogger}, Config{})
+	require.NoError(t, err)
+
+	body := "key=newkey&value=v&format=text"
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/web/keys", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: "stash-auth", Value: "testtoken"})
+	h.handleKeyCreate(httptest.NewRecorder(), req)
+
+	require.Len(t, auditLogger.LogAuditCalls(), 1)
+	require.NoError(t, logCtxErr)
+	assert.Equal(t, "alice", auditLogger.LogAuditCalls()[0].Entry.Actor)
+}
+
 func TestHandler_AuditLogging(t *testing.T) {
 	var capturedEntries []store.AuditEntry
 	auditLogger := &mocks.AuditLoggerMock{

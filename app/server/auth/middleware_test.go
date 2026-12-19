@@ -271,6 +271,51 @@ users:
 	})
 }
 
+func TestTokenMiddleware_TokenWinsOverSession(t *testing.T) {
+	content := `
+users:
+  - name: scoped
+    password: "$2a$04$N3p9HN1XKt7M8E0TBj9Jyex3aP8LXn4qGvYN8UxZJxU8aVH1Zf4kS"
+    permissions:
+      - prefix: "app/*"
+        access: rw
+tokens:
+  - token: "readtok"
+    permissions:
+      - prefix: "app/*"
+        access: r
+  - token: "othertok"
+    permissions:
+      - prefix: "other/*"
+        access: rw
+`
+	f := createTempFile(t, content)
+	svc, err := New(f, time.Hour, false, testSessionStore(t), nil)
+	require.NoError(t, err)
+	handler := mountTokenMiddleware(svc)
+	session, err := svc.CreateSession(t.Context(), "scoped")
+	require.NoError(t, err)
+
+	tbl := []struct {
+		name, token, path string
+		want              int
+	}{
+		{name: "read-only token denies a write the session allows", token: "readtok", path: "/kv/app/config", want: http.StatusForbidden},
+		{name: "token allows a write the session does not", token: "othertok", path: "/kv/other/key", want: http.StatusOK},
+		{name: "unknown token falls back to the session", token: "unknown", path: "/kv/app/config", want: http.StatusOK},
+	}
+	for _, tt := range tbl {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, tt.path, http.NoBody)
+			req.AddCookie(&http.Cookie{Name: "stash-auth", Value: session})
+			req.Header.Set("Authorization", "Bearer "+tt.token)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, tt.want, rec.Code)
+		})
+	}
+}
+
 func TestTokenMiddleware_PublicAccess(t *testing.T) {
 	content := `
 tokens:

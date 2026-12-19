@@ -248,6 +248,7 @@ POST   /logout                   # clear session, redirect to login
 - SSE tests: stash adds topics to `Service.subs` before go-sse's dispatcher registers them. Publish matching probe events until the subscriber flushes
 - Auth: YAML config file with users (web UI) and tokens (API), both use prefix-based ACL
 - Auth flow: username+password login creates session, session tracks username for permission checks
+- Auth precedence: a known API token wins over a session cookie in `TokenMiddleware`, `GetRequestActor`, `IsRequestAdmin` and `FilterKeysForRequest`; keep the four in the same order
 - Sessions: stored in database (sessions table), persist across server restarts, background cleanup of expired sessions
 - Permissions: prefix patterns (*, foo/*, exact) with access levels (r, w, rw), longest match wins
 - Auth hot-reload: fsnotify watches directory (not file) for atomic rename support, debounces 100ms

@@ -327,7 +327,7 @@ func (s *Service) FilterUserKeys(username string, keys []string) []string {
 }
 
 // filterTokenKeys filters keys based on token's read permissions.
-// returns nil if token doesn't exist.
+// returns nil if token doesn't exist, and an empty slice if it grants none of the keys.
 func (s *Service) filterTokenKeys(token string, keys []string) []string {
 	if s == nil {
 		return keys // no auth = show all keys
@@ -339,7 +339,7 @@ func (s *Service) filterTokenKeys(token string, keys []string) []string {
 		return nil
 	}
 
-	var filtered []string
+	filtered := []string{}
 	for _, key := range keys {
 		if acl.CheckKeyPermission(key, false) {
 			filtered = append(filtered, key)
