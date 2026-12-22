@@ -844,6 +844,8 @@ data: {"key":"app/db","action":"delete","timestamp":"2025-01-03T10:31:00Z"}
 
 Actions: `create`, `update`, `delete`
 
+A subscriber that stops reading is disconnected once an event cannot be written to it within 5 seconds, and has to subscribe again. Events sent while it was away are not replayed.
+
 Go client supports SSE subscriptions via `Subscribe`, `SubscribePrefix`, and `SubscribeAll` methods. See [Go Client Library](lib/stash/README.md) for details.
 
 ### Health check

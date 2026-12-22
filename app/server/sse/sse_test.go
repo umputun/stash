@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/umputun/stash/app/enum"
+	"github.com/umputun/stash/app/server/audit"
+	auditmocks "github.com/umputun/stash/app/server/audit/mocks"
 	"github.com/umputun/stash/app/server/auth"
 	"github.com/umputun/stash/app/server/sse/mocks"
 	"github.com/umputun/stash/app/store"
@@ -305,6 +309,110 @@ func TestService_Shutdown_WaitsForBlockedFlush(t *testing.T) {
 	laterCtx, laterCancel := context.WithTimeout(context.Background(), time.Second)
 	defer laterCancel()
 	require.NoError(t, svc.Shutdown(laterCtx))
+}
+
+// pins the hang where one subscriber that stopped reading blocked every later publish
+func TestService_Publish_DropsStalledSubscriber(t *testing.T) {
+	auditMock := &auditmocks.StoreMock{LogAuditFunc: func(context.Context, store.AuditEntry) error { return nil }}
+	tests := []struct {
+		name string
+		wrap func(http.Handler) http.Handler
+	}{
+		{"plain", func(h http.Handler) http.Handler { return h }},
+		{"behind audit middleware", audit.Middleware(auditMock, nil)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := New(nil)
+			svc.writeTimeout = 200 * time.Millisecond
+			mux := http.NewServeMux()
+			mux.Handle("GET /subscribe/{key...}", tt.wrap(svc))
+			server := httptest.NewUnstartedServer(mux)
+			server.Config.ConnState = func(c net.Conn, state http.ConnState) {
+				if tc, ok := c.(*net.TCPConn); ok && state == http.StateNew {
+					_ = tc.SetWriteBuffer(4096)
+				}
+			}
+			server.Start()
+			defer server.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			healthy := openStream(ctx, t, server.URL+"/subscribe/app/*", "X-Test", "healthy")
+
+			stalled, err := net.Dial("tcp", server.Listener.Addr().String())
+			require.NoError(t, err)
+			defer stalled.Close()
+			require.NoError(t, stalled.(*net.TCPConn).SetReadBuffer(4096))
+			_, err = stalled.Write([]byte("GET /subscribe/bulk/* HTTP/1.1\r\nHost: stash\r\n\r\n"))
+			require.NoError(t, err)
+
+			subscribers := func() int {
+				svc.mu.RLock()
+				defer svc.mu.RUnlock()
+				return len(svc.subs)
+			}
+			require.Eventually(t, func() bool { return subscribers() == 2 }, time.Second, 10*time.Millisecond)
+
+			dropped := make(chan struct{})
+			go func() {
+				defer close(dropped)
+				key := "bulk/" + strings.Repeat("k", 32*1024)
+				for subscribers() == 2 && ctx.Err() == nil {
+					svc.Publish(key, enum.AuditActionUpdate)
+				}
+			}()
+			select {
+			case <-dropped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("publish is blocked by the stalled subscriber")
+			}
+
+			svc.Publish("app/config", enum.AuditActionUpdate)
+			assert.Equal(t, []string{"app/config"}, healthy.keys(1))
+		})
+	}
+}
+
+func TestService_Shutdown_EndsIdleStreamCleanly(t *testing.T) {
+	svc := New(nil)
+	svc.writeTimeout = 100 * time.Millisecond
+	mux := http.NewServeMux()
+	mux.Handle("GET /subscribe/{key...}", svc)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/subscribe/k", http.NoBody)
+	require.NoError(t, err)
+
+	connected, published := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(published)
+		for {
+			select {
+			case <-connected:
+				return
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+				svc.Publish("k", enum.AuditActionUpdate)
+			}
+		}
+	}()
+	resp, err := http.DefaultClient.Do(req)
+	close(connected)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	<-published
+
+	time.Sleep(3 * svc.writeTimeout)
+	require.NoError(t, svc.Shutdown(ctx))
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), `"key":"k"`)
 }
 
 func TestService_Publish_NoSubscribers(t *testing.T) {
