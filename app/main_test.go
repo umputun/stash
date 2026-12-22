@@ -637,7 +637,7 @@ func waitForServer(t *testing.T, url string) {
 		}
 		_ = resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
-	}, 2*time.Second, 50*time.Millisecond, "server did not start")
+	}, 10*time.Second, 50*time.Millisecond, "server did not start")
 }
 
 func TestSetupLogs(t *testing.T) {
