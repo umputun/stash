@@ -18,6 +18,10 @@ import (
 	"github.com/umputun/stash/app/store"
 )
 
+// writeTimeout is how long one event may take to reach a subscriber. It stays well below the default
+// server write timeout, as a write request can wait this long for a stalled subscriber.
+const writeTimeout = 5 * time.Second
+
 //go:generate moq -out mocks/auth.go -pkg mocks -skip-ensure -fmt goimports . AuthProvider
 
 // AuthProvider defines the interface for auth operations needed by SSE.
@@ -42,6 +46,8 @@ type Service struct {
 	mu       sync.RWMutex
 	subs     map[string]subscriber // topic -> subscriber
 
+	writeTimeout time.Duration
+
 	shutdownOnce sync.Once
 	shuttingDown chan struct{} // closed when Shutdown starts
 	shutdownDone chan struct{} // closed only once the dispatcher has stopped
@@ -62,19 +68,38 @@ func (sub subscriber) matches(key string) bool {
 	return key == sub.key
 }
 
+// timedSession gives every event its own write deadline, so a client that stopped reading
+// fails and is dropped instead of blocking the dispatcher.
+type timedSession struct {
+	*sse.Session
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+// Send starts the deadline, which covers the Flush the dispatcher calls next.
+func (ts timedSession) Send(msg *sse.Message) error {
+	// a writer without deadline support is logged once by ServeHTTP and still gets its events
+	_ = ts.rc.SetWriteDeadline(time.Now().Add(ts.timeout))
+	if err := ts.Session.Send(msg); err != nil {
+		return fmt.Errorf("send event: %w", err)
+	}
+	return nil
+}
+
 // New creates a new SSE service.
 func New(auth AuthProvider) *Service {
 	return &Service{
 		provider:     &sse.Joe{},
 		auth:         auth,
 		subs:         make(map[string]subscriber),
+		writeTimeout: writeTimeout,
 		shuttingDown: make(chan struct{}),
 		shutdownDone: make(chan struct{}),
 	}
 }
 
 // ServeHTTP implements http.Handler for SSE subscriptions.
-// Extends write deadline to allow long-lived streaming connections.
+// Lifts the server's write deadline to allow long-lived streaming connections; each event has its own.
 // The session is driven here rather than through sse.Server: go-sse writes events from its
 // dispatcher goroutine and lets a session return on the shutdown signal before that goroutine
 // has stopped, so this handler must not write to or release the connection until it has.
@@ -100,7 +125,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sub := sse.Subscription{Client: session, LastEventID: session.LastEventID, Topics: []string{topic}}
+	client := timedSession{Session: session, rc: rc, timeout: s.writeTimeout}
+	sub := sse.Subscription{Client: client, LastEventID: session.LastEventID, Topics: []string{topic}}
 	if err := s.provider.Subscribe(r.Context(), sub); err != nil {
 		log.Printf("[DEBUG] sse: session ended: %v", err)
 	}
@@ -110,6 +136,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		<-s.shutdownDone
 	default:
 	}
+
+	// the last event's deadline may have passed, and net/http still has to write the end of the stream
+	_ = rc.SetWriteDeadline(time.Now().Add(s.writeTimeout))
 }
 
 // onSession validates params and auth and registers the subscriber, returning its topic.
