@@ -9,6 +9,10 @@ updates:
       go-modules:
         patterns:
           - "*"
+    ignore:
+      # comes only through lcw, 9.24 adds 10 MB to the binary
+      - dependency-name: github.com/redis/go-redis/v9
+        versions: [">=9.24"]
 
   - package-ecosystem: github-actions
     directory: /
