@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +30,7 @@ type LocalstackTestContainer struct {
 
 // NewLocalstackTestContainer creates a new Localstack test container and returns a LocalstackTestContainer instance
 func NewLocalstackTestContainer(ctx context.Context, t *testing.T) *LocalstackTestContainer {
+	t.Helper()
 	lc, err := NewLocalstackTestContainerE(ctx)
 	require.NoError(t, err)
 	return lc
@@ -40,7 +40,7 @@ func NewLocalstackTestContainer(ctx context.Context, t *testing.T) *LocalstackTe
 // Returns error instead of using require.NoError, suitable for TestMain usage.
 func NewLocalstackTestContainerE(ctx context.Context) (*LocalstackTestContainer, error) {
 	req := testcontainers.ContainerRequest{
-		Image:        "localstack/localstack:3.0.0",
+		Image:        "localstack/localstack:4.14.0",
 		ExposedPorts: []string{"4566/tcp"},
 		Env: map[string]string{
 			"SERVICES":              "s3",
@@ -54,45 +54,22 @@ func NewLocalstackTestContainerE(ctx context.Context) (*LocalstackTestContainer,
 		).WithDeadline(time.Minute),
 	}
 
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
+	started, err := startMapped(ctx, &req, "localstack", "4566")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create localstack container: %w", err)
+		return nil, err
 	}
 
-	host, err := container.Host(ctx)
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get container host: %w", err)
-	}
-
-	port, err := container.MappedPort(ctx, "4566")
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get mapped port: %w", err)
-	}
-
-	endpoint := fmt.Sprintf("http://%s:%s", host, port.Port())
 	return &LocalstackTestContainer{
-		Container: container,
-		Endpoint:  endpoint,
+		Container: started.container,
+		Endpoint:  fmt.Sprintf("http://%s:%s", started.host, started.port.Port()),
 	}, nil
 }
 
 // MakeS3Connection creates a new S3 connection using the test container endpoint and returns the connection and a bucket name
 func (lc *LocalstackTestContainer) MakeS3Connection(ctx context.Context, t *testing.T) (client *s3.Client, bucketName string) {
-	cfg, err := config.LoadDefaultConfig(ctx,
-		config.WithRegion("us-east-1"),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", "")),
-	)
+	t.Helper()
+	client, err := lc.createS3Client(ctx)
 	require.NoError(t, err)
-
-	client = s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(lc.Endpoint)
-		o.UsePathStyle = true
-	})
 
 	bucketName = fmt.Sprintf("test-bucket-%d-%d", time.Now().UnixNano(), lc.counter.Add(1))
 	_, err = client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucketName)})
@@ -131,10 +108,6 @@ func (lc *LocalstackTestContainer) GetFile(ctx context.Context, bucketName, obje
 		return fmt.Errorf("failed to create local directory %s: %w", localDir, err)
 	}
 
-	if !strings.HasPrefix(filepath.Clean(localPath), filepath.Clean(localDir)) {
-		return fmt.Errorf("localPath %s attempts to escape from directory %s", localPath, localDir)
-	}
-
 	// get object from S3
 	output, err := client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(bucketName),
@@ -146,7 +119,7 @@ func (lc *LocalstackTestContainer) GetFile(ctx context.Context, bucketName, obje
 	defer output.Body.Close()
 
 	// create local file
-	file, err := os.OpenFile(localPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- localPath validated above
+	file, err := os.OpenFile(localPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- the path is set by the test
 	if err != nil {
 		return fmt.Errorf("failed to create local file %s: %w", localPath, err)
 	}
@@ -167,12 +140,8 @@ func (lc *LocalstackTestContainer) SaveFile(ctx context.Context, localPath, buck
 		return fmt.Errorf("failed to create S3 client: %w", err)
 	}
 
-	if !strings.HasPrefix(filepath.Clean(localPath), filepath.Clean(filepath.Dir(localPath))) {
-		return fmt.Errorf("localPath %s attempts to escape from its directory", localPath)
-	}
-
 	// read local file
-	fileData, err := os.ReadFile(localPath) // #nosec G304 -- localPath validated above
+	fileData, err := os.ReadFile(localPath) // #nosec G304 -- the path is set by the test
 	if err != nil {
 		return fmt.Errorf("failed to read local file %s: %w", localPath, err)
 	}
@@ -207,12 +176,17 @@ func (lc *LocalstackTestContainer) ListFiles(ctx context.Context, bucketName, pr
 		input.Prefix = aws.String(prefix)
 	}
 
-	output, err := client.ListObjectsV2(ctx, input)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list objects in bucket %s: %w", bucketName, err)
+	var objects []types.Object
+	pages := s3.NewListObjectsV2Paginator(client, input)
+	for pages.HasMorePages() {
+		output, err := pages.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list objects in bucket %s: %w", bucketName, err)
+		}
+		objects = append(objects, output.Contents...)
 	}
 
-	return output.Contents, nil
+	return objects, nil
 }
 
 // DeleteFile deletes an object from S3

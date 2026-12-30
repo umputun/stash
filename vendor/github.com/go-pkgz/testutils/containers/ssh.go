@@ -1,9 +1,13 @@
 package containers
 
 import (
+	"bytes"
 	"context"
+	"embed"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,16 +22,22 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+//go:embed testdata/test_ssh_key testdata/test_ssh_key.pub
+var builtinKeys embed.FS
+
 // SSHTestContainer is a wrapper around a testcontainers.Container that provides an SSH server
 type SSHTestContainer struct {
 	Container testcontainers.Container
 	Host      string
 	Port      nat.Port
 	User      string
+
+	privateKey string // not a slice, to keep the struct comparable
 }
 
 // NewSSHTestContainer creates a new SSH test container and returns an SSHTestContainer instance
 func NewSSHTestContainer(ctx context.Context, t *testing.T) *SSHTestContainer {
+	t.Helper()
 	return NewSSHTestContainerWithUser(ctx, t, "test")
 }
 
@@ -39,6 +49,7 @@ func NewSSHTestContainerE(ctx context.Context) (*SSHTestContainer, error) {
 
 // NewSSHTestContainerWithUser creates a new SSH test container with a specific user
 func NewSSHTestContainerWithUser(ctx context.Context, t *testing.T, user string) *SSHTestContainer {
+	t.Helper()
 	sc, err := NewSSHTestContainerWithUserE(ctx, user)
 	require.NoError(t, err)
 	return sc
@@ -47,9 +58,9 @@ func NewSSHTestContainerWithUser(ctx context.Context, t *testing.T, user string)
 // NewSSHTestContainerWithUserE creates a new SSH test container with a specific user.
 // Returns error instead of using require.NoError, suitable for TestMain usage.
 func NewSSHTestContainerWithUserE(ctx context.Context, user string) (*SSHTestContainer, error) {
-	pubKey, err := os.ReadFile("testdata/test_ssh_key.pub")
+	privateKey, pubKey, err := sshKeys()
 	if err != nil {
-		return nil, fmt.Errorf("failed to read SSH public key: %w", err)
+		return nil, err
 	}
 
 	req := testcontainers.ContainerRequest{
@@ -57,7 +68,7 @@ func NewSSHTestContainerWithUserE(ctx context.Context, user string) (*SSHTestCon
 		ExposedPorts: []string{"2222/tcp"},
 		WaitingFor:   wait.NewLogStrategy("done.").WithStartupTimeout(time.Minute),
 		Files: []testcontainers.ContainerFile{
-			{HostFilePath: "testdata/test_ssh_key.pub", ContainerFilePath: "/authorized_key"},
+			{Reader: bytes.NewReader(pubKey), ContainerFilePath: "/authorized_key"},
 		},
 		Env: map[string]string{
 			"PUBLIC_KEY":  string(pubKey),
@@ -67,32 +78,36 @@ func NewSSHTestContainerWithUserE(ctx context.Context, user string) (*SSHTestCon
 		},
 	}
 
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
+	started, err := startMapped(ctx, &req, "ssh", "2222")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create ssh container: %w", err)
-	}
-
-	host, err := container.Host(ctx)
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get container host: %w", err)
-	}
-
-	port, err := container.MappedPort(ctx, "2222")
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get mapped port: %w", err)
+		return nil, err
 	}
 
 	return &SSHTestContainer{
-		Container: container,
-		Host:      host,
-		Port:      nat.Port(port.String()),
-		User:      user,
+		Container:  started.container,
+		Host:       started.host,
+		Port:       nat.Port(started.port.String()),
+		User:       user,
+		privateKey: string(privateKey),
 	}, nil
+}
+
+// sshKeys reads the key pair from testdata of the tested package, or the built-in one if it has neither of the files
+func sshKeys() (private, public []byte, err error) {
+	const privateName, publicName = "testdata/test_ssh_key", "testdata/test_ssh_key.pub"
+	private, privateErr := os.ReadFile(privateName)
+	public, publicErr := os.ReadFile(publicName)
+	if errors.Is(privateErr, fs.ErrNotExist) && errors.Is(publicErr, fs.ErrNotExist) {
+		private, privateErr = builtinKeys.ReadFile(privateName)
+		public, publicErr = builtinKeys.ReadFile(publicName)
+	}
+	if privateErr != nil {
+		return nil, nil, fmt.Errorf("failed to read SSH private key: %w", privateErr)
+	}
+	if publicErr != nil {
+		return nil, nil, fmt.Errorf("failed to read SSH public key: %w", publicErr)
+	}
+	return private, public, nil
 }
 
 // Address returns the SSH server address in host:port format
@@ -102,12 +117,14 @@ func (sc *SSHTestContainer) Address() string {
 
 // connect establishes an SSH connection and returns a SFTP client
 func (sc *SSHTestContainer) connect(_ context.Context) (sftpClient *sftp.Client, sshClient *ssh.Client, err error) {
-	key, err := os.ReadFile("testdata/test_ssh_key")
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read SSH private key: %w", err)
+	privateKey := []byte(sc.privateKey)
+	if len(privateKey) == 0 { // not made by one of the constructors
+		if privateKey, _, err = sshKeys(); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	signer, err := ssh.ParsePrivateKey(key)
+	signer, err := ssh.ParsePrivateKey(privateKey)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse SSH private key: %w", err)
 	}
@@ -153,10 +170,6 @@ func (sc *SSHTestContainer) GetFile(ctx context.Context, remotePath, localPath s
 		return fmt.Errorf("failed to create local directory %s: %w", localDir, err)
 	}
 
-	if !strings.HasPrefix(filepath.Clean(localPath), filepath.Clean(localDir)) {
-		return fmt.Errorf("localPath %s attempts to escape from directory %s", localPath, localDir)
-	}
-
 	// open remote file
 	remoteFile, err := sftpClient.Open(remotePath)
 	if err != nil {
@@ -165,7 +178,7 @@ func (sc *SSHTestContainer) GetFile(ctx context.Context, remotePath, localPath s
 	defer remoteFile.Close()
 
 	// create local file
-	localFile, err := os.OpenFile(localPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- localPath validated above
+	localFile, err := os.OpenFile(localPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- the path is set by the test
 	if err != nil {
 		return fmt.Errorf("failed to create local file %s: %w", localPath, err)
 	}
@@ -188,12 +201,8 @@ func (sc *SSHTestContainer) SaveFile(ctx context.Context, localPath, remotePath 
 	defer sftpClient.Close()
 	defer sshClient.Close()
 
-	if !strings.HasPrefix(filepath.Clean(localPath), filepath.Clean(filepath.Dir(localPath))) {
-		return fmt.Errorf("localPath %s attempts to escape from its directory", localPath)
-	}
-
 	// open local file
-	localFile, err := os.Open(localPath) // #nosec G304 -- localPath validated above
+	localFile, err := os.Open(localPath) // #nosec G304 -- the path is set by the test
 	if err != nil {
 		return fmt.Errorf("failed to open local file %s: %w", localPath, err)
 	}

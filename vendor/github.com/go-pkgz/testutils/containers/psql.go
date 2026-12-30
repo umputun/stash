@@ -24,6 +24,7 @@ type PostgresTestContainer struct {
 
 // NewPostgresTestContainer creates a new PostgreSQL test container with default settings
 func NewPostgresTestContainer(ctx context.Context, t *testing.T) *PostgresTestContainer {
+	t.Helper()
 	return NewPostgresTestContainerWithDB(ctx, t, "test")
 }
 
@@ -35,6 +36,7 @@ func NewPostgresTestContainerE(ctx context.Context) (*PostgresTestContainer, err
 
 // NewPostgresTestContainerWithDB creates a new PostgreSQL test container with a specific database name
 func NewPostgresTestContainerWithDB(ctx context.Context, t *testing.T, dbName string) *PostgresTestContainer {
+	t.Helper()
 	pc, err := NewPostgresTestContainerWithDBE(ctx, dbName)
 	require.NoError(t, err)
 	return pc
@@ -61,30 +63,15 @@ func NewPostgresTestContainerWithDBE(ctx context.Context, dbName string) (*Postg
 		).WithDeadline(time.Minute),
 	}
 
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
+	started, err := startMapped(ctx, &req, "postgres", "5432")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create postgres container: %w", err)
-	}
-
-	host, err := container.Host(ctx)
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get container host: %w", err)
-	}
-
-	port, err := container.MappedPort(ctx, "5432")
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get mapped port: %w", err)
+		return nil, err
 	}
 
 	return &PostgresTestContainer{
-		Container: container,
-		Host:      host,
-		Port:      nat.Port(port.String()),
+		Container: started.container,
+		Host:      started.host,
+		Port:      nat.Port(started.port.String()),
 		User:      defaultUser,
 		Password:  defaultPassword,
 		Database:  dbName,

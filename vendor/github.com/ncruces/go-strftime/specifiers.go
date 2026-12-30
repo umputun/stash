@@ -29,7 +29,7 @@ func goLayout(spec, flag byte, parsing bool) string {
 		}
 		return "02"
 	case 'j':
-		if flag == '-' {
+		if flag == '-' || parsing {
 			if parsing {
 				return "__2"
 			}
@@ -229,7 +229,7 @@ func uts35Pattern(spec, flag byte) string {
 	}
 }
 
-// http://man.he.net/man3/strftime
+// https://pubs.opengroup.org/onlinepubs/9699919799/functions/strftime.html
 func okModifier(mod, spec byte) bool {
 	if mod == 'E' {
 		return strings.Contains("cCxXyY", string(spec))

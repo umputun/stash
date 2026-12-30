@@ -24,6 +24,7 @@ type MongoTestContainer struct {
 
 // NewMongoTestContainer creates a new MongoDB test container
 func NewMongoTestContainer(ctx context.Context, t *testing.T, mongoVersion int) *MongoTestContainer {
+	t.Helper()
 	mc, err := NewMongoTestContainerE(ctx, mongoVersion)
 	require.NoError(t, err)
 	return mc
@@ -39,29 +40,14 @@ func NewMongoTestContainerE(ctx context.Context, mongoVersion int) (*MongoTestCo
 		WaitingFor:   wait.ForLog("Waiting for connections").WithStartupTimeout(time.Minute),
 	}
 
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
+	started, err := startMapped(ctx, &req, "mongo", "27017")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create mongo container: %w", err)
+		return nil, err
 	}
 
-	host, err := container.Host(ctx)
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get container host: %w", err)
-	}
-
-	port, err := container.MappedPort(ctx, "27017")
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get mapped port: %w", err)
-	}
-
-	uri := fmt.Sprintf("mongodb://%s:%s", host, port.Port())
+	uri := fmt.Sprintf("mongodb://%s:%s", started.host, started.port.Port())
 	if err = os.Setenv("MONGO_TEST", uri); err != nil {
-		_ = container.Terminate(ctx)
+		_ = testcontainers.TerminateContainer(started.container, testcontainers.StopTimeout(0))
 		return nil, fmt.Errorf("failed to set MONGO_TEST env: %w", err)
 	}
 
@@ -72,12 +58,12 @@ func NewMongoTestContainerE(ctx context.Context, mongoVersion int) (*MongoTestCo
 		} else {
 			_ = os.Unsetenv("MONGO_TEST")
 		}
-		_ = container.Terminate(ctx)
+		_ = testcontainers.TerminateContainer(started.container, testcontainers.StopTimeout(0))
 		return nil, fmt.Errorf("failed to connect to mongo: %w", err)
 	}
 
 	return &MongoTestContainer{
-		Container: container,
+		Container: started.container,
 		URI:       uri,
 		Client:    client,
 		origURL:   origURL,

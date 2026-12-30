@@ -7,7 +7,7 @@ import (
 
 // Config controls opt-in parsing extensions. The zero value is strict and
 // accepts only RFC 8259 JSON strings and escapes.
-// SYS-REQ-115
+// Documents: SYS-REQ-115
 type Config struct {
 	AllowSingleQuotes   bool // #160: accept 'key':'value' alongside "key":"value"
 	AllowUnknownEscapes bool // #115: accept unknown escape sequences instead of erroring
@@ -16,11 +16,11 @@ type Config struct {
 
 // DefaultConfig is the strict parser configuration used by package-level
 // functions.
-// SYS-REQ-115
+// Documents: SYS-REQ-115
 var DefaultConfig = Config{}
 
 // Lenient accepts single-quoted strings and unknown escape sequences.
-// SYS-REQ-115
+// Documents: SYS-REQ-115
 var Lenient = Config{
 	AllowSingleQuotes:   true,
 	AllowUnknownEscapes: true,
@@ -75,6 +75,8 @@ func (c Config) Delete(data []byte, keys ...string) []byte {
 }
 
 // ArrayEach iterates over the addressed array using c's parsing options.
+// Callback offsets follow [ArrayEach]. For both single- and double-quoted
+// strings, a successful callback reports the opening quote's index plus two.
 // SYS-REQ-115
 func (c Config) ArrayEach(data []byte, cb func([]byte, ValueType, int, error), keys ...string) (int, error) {
 	return arrayEachConfig(c, data, cb, keys...)

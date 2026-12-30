@@ -28,7 +28,7 @@ prep_site:
 	cd site && pip install -r requirements.txt && mkdocs build
 
 e2e-setup:
-	go run github.com/playwright-community/playwright-go/cmd/playwright@latest install --with-deps chromium
+	go run github.com/mxschmitt/playwright-go/cmd/playwright@v0.6401.0 install --with-deps chromium
 
 e2e:
 	go test -v -failfast -count=1 -timeout=5m -tags=e2e ./e2e/...

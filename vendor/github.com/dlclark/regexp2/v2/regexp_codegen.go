@@ -27,6 +27,7 @@ type cacheKey struct {
 	pattern                  string
 	opt                      RegexOptions
 	maintainCaptureOrder     bool
+	maxNestingDepth          int
 	maxBacktrackingStackSize int
 }
 
@@ -58,6 +59,7 @@ func newEngineRegexp(pattern string, c compileConfig, engine RuntimeEngineData) 
 		stringPrefixFilter: engine.StringPrefixFilter,
 		leftContextRunes:   leftContext,
 	}
+	re.initCaptureNames()
 	re.initCaches()
 	return re
 }
@@ -77,6 +79,7 @@ func cacheKeyFromConfig(pattern string, c compileConfig) cacheKey {
 		pattern:                  pattern,
 		opt:                      c.regexOptions,
 		maintainCaptureOrder:     c.maintainCaptureOrder,
+		maxNestingDepth:          c.maxNestingDepth,
 		maxBacktrackingStackSize: c.optimizations.MaxBacktrackingStackSize,
 	}
 }

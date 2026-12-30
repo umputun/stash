@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgpassfile"
 	"github.com/jackc/pgservicefile"
+	"github.com/jackc/pgx/v5/internal/connstring"
 	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 	"github.com/jackc/pgx/v5/pgproto3"
 )
@@ -58,6 +59,14 @@ type Config struct {
 	Fallbacks       []*FallbackConfig
 
 	SSLNegotiation string // sslnegotiation=postgres or sslnegotiation=direct
+
+	// SSLCertMode controls client certificate usage. Valid values are "disable", "allow", and "require".
+	// The default is "allow"; an empty field is also treated as "allow".
+	// "disable" prevents sending a certificate, even if TLSConfig supplies one.
+	// "require" rejects successful authentication unless the server requested and the client sent a certificate.
+	// TLS session resumption is disabled in "require" mode so that every connection exchanges a certificate.
+	// It does not guarantee that the server validated the certificate.
+	SSLCertMode string
 
 	// AfterNetConnect is called after the network connection, including TLS if applicable, is established but before any
 	// PostgreSQL protocol communication. It takes the established net.Conn and returns a net.Conn that will be used in
@@ -111,6 +120,10 @@ type Config struct {
 	RequireAuth string
 
 	createdByParseConfig bool // Used to enforce created by ParseConfig rule.
+
+	// File-backed client certificates are installed only on connection-specific TLS
+	// configs, so callers can override Certificates or GetClientCertificate.
+	clientCertificateLoaders map[*tls.Config]func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
 }
 
 // defaultPort is the port used when neither the connection string, the environment, nor the
@@ -169,8 +182,18 @@ type ParseConfigOptions struct {
 func (c *Config) Copy() *Config {
 	newConf := new(Config)
 	*newConf = *c
+	if c.clientCertificateLoaders != nil {
+		newConf.clientCertificateLoaders = make(map[*tls.Config]func(*tls.CertificateRequestInfo) (*tls.Certificate, error), len(c.clientCertificateLoaders))
+	}
+	cloneTLSConfig := func(config *tls.Config) *tls.Config {
+		cloned := config.Clone()
+		if loader := c.clientCertificateLoaders[config]; loader != nil {
+			newConf.clientCertificateLoaders[cloned] = loader
+		}
+		return cloned
+	}
 	if newConf.TLSConfig != nil {
-		newConf.TLSConfig = c.TLSConfig.Clone()
+		newConf.TLSConfig = cloneTLSConfig(c.TLSConfig)
 	}
 	if newConf.RuntimeParams != nil {
 		newConf.RuntimeParams = make(map[string]string, len(c.RuntimeParams))
@@ -182,7 +205,7 @@ func (c *Config) Copy() *Config {
 			newFallback := new(FallbackConfig)
 			*newFallback = *fallback
 			if newFallback.TLSConfig != nil {
-				newFallback.TLSConfig = fallback.TLSConfig.Clone()
+				newFallback.TLSConfig = cloneTLSConfig(fallback.TLSConfig)
 			}
 			newConf.Fallbacks[i] = newFallback
 		}
@@ -200,10 +223,12 @@ type FallbackConfig struct {
 
 // connectOneConfig is the configuration for a single attempt to connect to a single host.
 type connectOneConfig struct {
-	network          string
-	address          string
-	originalHostname string      // original hostname before resolving
-	tlsConfig        *tls.Config // nil disables TLS
+	info           ConnectionInfo
+	tlsConfigFunc  func(context.Context) (*tls.Config, error)
+	allowPlaintext bool
+	usedPlaintext  bool
+	usedPassword   bool        // the server requested password authentication
+	tlsConfig      *tls.Config // nil disables TLS
 }
 
 // isAbsolutePath checks if the provided value is an absolute path either
@@ -254,6 +279,11 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 // through the connection string be done there. In particular the fields Host, Port, TLSConfig, and Fallbacks can be
 // interdependent (e.g. TLSConfig needs knowledge of the host to validate the server certificate). These fields should
 // not be modified individually. They should all be modified or all left unchanged.
+//
+// Client certificates configured with sslcert and sslkey are reloaded for each TLS certificate request.
+// Setting TLSConfig.Certificates (including a non-nil empty slice) or TLSConfig.GetClientCertificate overrides
+// this behavior. Replacing TLSConfig discards its file-backed certificate settings; use Config.Copy to retain
+// those settings when copying a configuration.
 //
 // ParseConfig supports specifying multiple hosts in similar manner to libpq. Host and port may include comma separated
 // values that will be tried in order. This can be used as part of a high availability system. See
@@ -320,6 +350,11 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 // When multiple hosts are specified, libpq allows them to have different passwords set via the .pgpass file. pgconn
 // does not.
 //
+// When sslmode is verify-ca or verify-full and no root certificate is configured (sslrootcert, PGSSLROOTCERT, or the
+// default root.crt file), libpq fails. ParseConfig verifies the server certificate against the system roots instead.
+// Because anyone can get a certificate from a system-trusted CA for a host they control, verify-ca then also verifies
+// the host name, the same as verify-full. Roots assigned to TLSConfig.RootCAs count as configured roots.
+//
 // URL query parameters that libpq does not recognize cause libpq to fail with an "invalid URI query parameter" error.
 // ParseConfig accepts them: they become runtime parameters or pgx-specific options (e.g. pool_max_conns).
 //
@@ -340,6 +375,8 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 //   - servicefile.
 //     libpq only reads servicefile from the PGSERVICEFILE environment variable. ParseConfig accepts servicefile as a
 //     part of the connection string.
+//
+// [Connect2] is recommended instead of parsing a config and connecting with it.
 func ParseConfig(connString string) (*Config, error) {
 	var parseConfigOptions ParseConfigOptions
 	return ParseConfigWithOptions(connString, parseConfigOptions)
@@ -348,81 +385,17 @@ func ParseConfig(connString string) (*Config, error) {
 // ParseConfigWithOptions builds a *Config from connString and options with similar behavior to the PostgreSQL standard
 // C library libpq. options contains settings that cannot be specified in a connString such as providing a function to
 // get the SSL password.
+//
+// [Connect2] is recommended instead of parsing a config and connecting with it.
 func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Config, error) {
 	defaultSettings := defaultSettings()
 	envSettings := parseEnvSettings()
+	// Legacy parsing ignores empty environment settings except sslcertmode.
+	maps.DeleteFunc(envSettings, func(k, v string) bool { return v == "" && k != "sslcertmode" })
 
-	connStringSettings := make(map[string]string)
-	var urlMeta parseURLMeta
-	if connString != "" {
-		var err error
-		// connString may be a database URL or in PostgreSQL keyword/value format
-		if strings.HasPrefix(connString, "postgres://") || strings.HasPrefix(connString, "postgresql://") {
-			connStringSettings, urlMeta, err = parseURLSettings(connString)
-			if err != nil {
-				return nil, &ParseConfigError{ConnString: connString, msg: "failed to parse as URL", err: err}
-			}
-		} else {
-			connStringSettings, err = parseKeywordValueSettings(connString)
-			if err != nil {
-				return nil, &ParseConfigError{ConnString: connString, msg: "failed to parse as keyword/value", err: err}
-			}
-		}
-	}
-
-	if options.ConnStringAllowedKeys != nil {
-		allowed := make(map[string]struct{}, len(options.ConnStringAllowedKeys))
-		for _, k := range options.ConnStringAllowedKeys {
-			allowed[canonicalConnStringKey(k)] = struct{}{}
-		}
-		notAllowed := func(k string) error {
-			return &ParseConfigError{ConnString: connString, msg: fmt.Sprintf("connection string key %q is not in ConnStringAllowedKeys", k)}
-		}
-		_, sslAllowed := allowed["ssl"]
-		_, sslmodeAllowed := allowed["sslmode"]
-
-		// Repeated-key handling and the URI ssl=true alias rewrite can remove
-		// ssl/sslmode occurrences from the final settings map, so those two keys
-		// are validated from what the user actually wrote -- every occurrence,
-		// fail closed -- rather than from what survived. The alias itself is
-		// accepted under either spelling, the same way dbname/database are
-		// interchangeable; an explicit sslmode key or a non-"true" ssl value
-		// only matches its own spelling.
-		if urlMeta.sawRawSSLKey && !sslAllowed {
-			return nil, notAllowed("ssl")
-		}
-		if urlMeta.sawExplicitSSLModeKey && !sslmodeAllowed {
-			return nil, notAllowed("sslmode")
-		}
-		if urlMeta.sawSSLTrueAlias && !sslAllowed && !sslmodeAllowed {
-			return nil, notAllowed("ssl")
-		}
-
-		for k := range connStringSettings {
-			if _, ok := allowed[k]; ok {
-				continue
-			}
-			// A multi-host URI with no explicit ports produces an implied
-			// all-empty port list (e.g. ","), matching libpq. Only that list
-			// -- identified by the parser from the raw syntax, not inferred
-			// from the value -- is exempt from the allow-list: it carries no
-			// user-supplied port text. An explicit empty port (?port= in a
-			// URI or port= in keyword/value form) is user-supplied, and
-			// because a present-but-empty port still shadows PGPORT it must
-			// pass the allow-list like any other key.
-			if k == "port" && urlMeta.impliedEmptyPortList {
-				continue
-			}
-			// A surviving ssl or sslmode entry from a URI was already
-			// validated above against every spelling the user wrote.
-			if k == "ssl" && urlMeta.sawRawSSLKey {
-				continue
-			}
-			if k == "sslmode" && (urlMeta.sawSSLTrueAlias || urlMeta.sawExplicitSSLModeKey) {
-				continue
-			}
-			return nil, notAllowed(k)
-		}
+	connStringSettings, err := parseConnectionString(connString, options.ConnStringAllowedKeys)
+	if err != nil {
+		return nil, err
 	}
 
 	settings := mergeSettings(defaultSettings, envSettings, connStringSettings)
@@ -481,6 +454,15 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 		},
 	}
 
+	sslCertMode, present := settings["sslcertmode"]
+	if !present {
+		sslCertMode = "allow"
+	}
+	config.SSLCertMode, err = parseSSLCertMode(sslCertMode)
+	if err != nil {
+		return nil, &ParseConfigError{ConnString: connString, msg: "invalid sslcertmode", err: err}
+	}
+
 	if connectTimeoutSetting, present := settings["connect_timeout"]; present {
 		connectTimeout, err := parseConnectTimeoutSetting(connectTimeoutSetting)
 		if err != nil {
@@ -506,6 +488,7 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 		"sslmode":              {},
 		"sslkey":               {},
 		"sslcert":              {},
+		"sslcertmode":          {},
 		"sslrootcert":          {},
 		"sslnegotiation":       {},
 		"sslpassword":          {},
@@ -585,7 +568,7 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 			tlsConfigs = append(tlsConfigs, nil)
 		} else {
 			var err error
-			tlsConfigs, err = configTLS(settings, host, options)
+			tlsConfigs, err = config.configTLS(settings, host, options)
 			if err != nil {
 				return nil, &ParseConfigError{ConnString: connString, msg: "failed to configure TLS", err: err}
 			}
@@ -688,6 +671,83 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	return config, nil
 }
 
+func parseConnectionString(connString string, allowedKeys []string) (map[string]string, error) {
+	connStringSettings := make(map[string]string)
+	var urlMeta parseURLMeta
+	if connString != "" {
+		var err error
+		// connString may be a database URL or in PostgreSQL keyword/value format
+		if strings.HasPrefix(connString, "postgres://") || strings.HasPrefix(connString, "postgresql://") {
+			connStringSettings, urlMeta, err = parseURLSettings(connString)
+			if err != nil {
+				return nil, &ParseConfigError{ConnString: connString, msg: "failed to parse as URL", err: err}
+			}
+		} else {
+			connStringSettings, err = parseKeywordValueSettings(connString)
+			if err != nil {
+				return nil, &ParseConfigError{ConnString: connString, msg: "failed to parse as keyword/value", err: err}
+			}
+		}
+	}
+
+	if allowedKeys != nil {
+		allowed := make(map[string]struct{}, len(allowedKeys))
+		for _, k := range allowedKeys {
+			allowed[canonicalConnStringKey(k)] = struct{}{}
+		}
+		notAllowed := func(k string) error {
+			return &ParseConfigError{ConnString: connString, msg: fmt.Sprintf("connection string key %q is not in ConnStringAllowedKeys", k)}
+		}
+		_, sslAllowed := allowed["ssl"]
+		_, sslmodeAllowed := allowed["sslmode"]
+
+		// Repeated-key handling and the URI ssl=true alias rewrite can remove
+		// ssl/sslmode occurrences from the final settings map, so those two keys
+		// are validated from what the user actually wrote -- every occurrence,
+		// fail closed -- rather than from what survived. The alias itself is
+		// accepted under either spelling, the same way dbname/database are
+		// interchangeable; an explicit sslmode key or a non-"true" ssl value
+		// only matches its own spelling.
+		if urlMeta.sawRawSSLKey && !sslAllowed {
+			return nil, notAllowed("ssl")
+		}
+		if urlMeta.sawExplicitSSLModeKey && !sslmodeAllowed {
+			return nil, notAllowed("sslmode")
+		}
+		if urlMeta.sawSSLTrueAlias && !sslAllowed && !sslmodeAllowed {
+			return nil, notAllowed("ssl")
+		}
+
+		for k := range connStringSettings {
+			if _, ok := allowed[k]; ok {
+				continue
+			}
+			// A multi-host URI with no explicit ports produces an implied
+			// all-empty port list (e.g. ","), matching libpq. Only that list
+			// -- identified by the parser from the raw syntax, not inferred
+			// from the value -- is exempt from the allow-list: it carries no
+			// user-supplied port text. An explicit empty port (?port= in a
+			// URI or port= in keyword/value form) is user-supplied, and
+			// because a present-but-empty port still shadows PGPORT it must
+			// pass the allow-list like any other key.
+			if k == "port" && urlMeta.impliedEmptyPortList {
+				continue
+			}
+			// A surviving ssl or sslmode entry from a URI was already
+			// validated above against every spelling the user wrote.
+			if k == "ssl" && urlMeta.sawRawSSLKey {
+				continue
+			}
+			if k == "sslmode" && (urlMeta.sawSSLTrueAlias || urlMeta.sawExplicitSSLModeKey) {
+				continue
+			}
+			return nil, notAllowed(k)
+		}
+	}
+
+	return connStringSettings, nil
+}
+
 func mergeSettings(settingSets ...map[string]string) map[string]string {
 	settings := make(map[string]string)
 
@@ -713,6 +773,7 @@ func parseEnvSettings() map[string]string {
 		"PGSSLMODE":            "sslmode",
 		"PGSSLKEY":             "sslkey",
 		"PGSSLCERT":            "sslcert",
+		"PGSSLCERTMODE":        "sslcertmode",
 		"PGSSLSNI":             "sslsni",
 		"PGSSLROOTCERT":        "sslrootcert",
 		"PGSSLPASSWORD":        "sslpassword",
@@ -729,8 +790,7 @@ func parseEnvSettings() map[string]string {
 	}
 
 	for envname, realname := range nameMap {
-		value := os.Getenv(envname)
-		if value != "" {
+		if value, present := os.LookupEnv(envname); present {
 			settings[realname] = value
 		}
 	}
@@ -738,123 +798,28 @@ func parseEnvSettings() map[string]string {
 	return settings
 }
 
-var asciiSpace = [256]uint8{'\t': 1, '\n': 1, '\v': 1, '\f': 1, '\r': 1, ' ': 1}
-
-// unescapeKeywordValue applies libpq's backslash rule to the raw text of a
-// keyword/value value: a backslash is dropped and whatever follows it is taken
-// literally, whatever that character is. A backslash at the very end escapes
-// the end of the string, so it is dropped and contributes nothing -- which is
-// how libpq accepts `host=a\`. Only the unquoted branch can reach that case;
-// inside quotes the escaped terminator leaves the string unterminated and the
-// caller has already rejected it.
-func unescapeKeywordValue(s string) string {
-	if !strings.ContainsRune(s, '\\') {
-		return s
-	}
-
-	var sb strings.Builder
-	sb.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' {
-			i++
-			if i == len(s) {
-				break
-			}
-		}
-		sb.WriteByte(s[i])
-	}
-	return sb.String()
+func parseKeywordValueSettings(s string) (map[string]string, error) {
+	return parseKeywordValueSettingsChecked(s, nil)
 }
 
-func parseKeywordValueSettings(s string) (map[string]string, error) {
+func parseKeywordValueSettingsChecked(s string, checkKey func(string) error) (map[string]string, error) {
 	settings := make(map[string]string)
 
-	// Reject NUL bytes up front, as parseURLSettings does. libpq never sees one
-	// because its conninfo strings are NUL-terminated C strings; a Go string can
-	// carry a NUL through to the startup packet, where it acts as a parameter
-	// delimiter rather than data. StartupMessage.Encode refuses such parameters,
-	// but failing here reports the problem against the input that caused it.
-	if strings.IndexByte(s, 0) >= 0 {
-		return nil, errors.New("forbidden NUL byte in connection string")
-	}
-
-	// Trim any leading whitespace so that the loop exits cleanly when only
-	// spaces remain (e.g. trailing spaces after the last value).
-	s = strings.TrimLeft(s, " \t\n\r\v\f")
-	for len(s) > 0 {
-		var key, val string
-		eqIdx := strings.IndexRune(s, '=')
-		if eqIdx < 0 {
-			return nil, errors.New("invalid keyword/value")
-		}
-
-		key = strings.Trim(s[:eqIdx], " \t\n\r\v\f")
-		// libpq reads a keyword as a run of non-space characters and then
-		// requires the next non-space character to be '=', so whitespace
-		// inside a keyword terminates it and is an error. Trimming alone would
-		// accept the space as part of the key and turn a typo into a bogus
-		// RuntimeParam that only the server rejects. Report it as libpq does,
-		// naming the keyword it had read.
-		if i := strings.IndexAny(key, " \t\n\r\v\f"); i >= 0 {
-			return nil, fmt.Errorf(`missing "=" after %q in connection info string`, key[:i])
-		}
-		s = strings.TrimLeft(s[eqIdx+1:], " \t\n\r\v\f")
-		switch {
-		case len(s) == 0:
-		case s[0] != '\'':
-			end := 0
-			for ; end < len(s); end++ {
-				if asciiSpace[s[end]] == 1 {
-					break
-				}
-				if s[end] == '\\' {
-					end++
-					// A trailing backslash escapes the end of the string.
-					// libpq drops it and ends the value there. Break rather
-					// than let the loop's post-increment push end past len(s).
-					if end == len(s) {
-						break
-					}
-				}
-			}
-			val = unescapeKeywordValue(s[:end])
-			// Consume the value and trim any subsequent whitespace so that
-			// multiple trailing spaces don't cause a spurious parse failure.
-			s = strings.TrimLeft(s[end:], " \t\n\r\v\f")
-		default: // quoted string
-			s = s[1:]
-			end := 0
-			for ; end < len(s); end++ {
-				if s[end] == '\'' {
-					break
-				}
-				if s[end] == '\\' {
-					end++
-					if end == len(s) {
-						return nil, errors.New("unterminated quoted string in connection info string")
-					}
-				}
-			}
-			if end == len(s) {
-				return nil, errors.New("unterminated quoted string in connection info string")
-			}
-			val = unescapeKeywordValue(s[:end])
-			// Consume the closing quote and any subsequent whitespace.
-			s = strings.TrimLeft(s[end+1:], " \t\n\r\v\f")
-		}
-
+	err := connstring.ScanKeywords(s, func(key, val string, _, _ int) error {
 		key = canonicalConnStringKey(key)
-
-		if key == "" {
-			return nil, errors.New("invalid keyword/value")
+		if checkKey != nil {
+			if err := checkKey(key); err != nil {
+				return err
+			}
 		}
-
-		if key == "user" && val == "" {
-			continue
+		if key != "user" || val != "" {
+			settings[key] = val
 		}
-		settings[key] = val
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
 	return settings, nil
 }
 
@@ -880,12 +845,16 @@ func parseServiceSettings(servicefilePath, serviceName string) (map[string]strin
 // configTLS uses libpq's TLS parameters to construct  []*tls.Config. It is
 // necessary to allow returning multiple TLS configs as sslmode "allow" and
 // "prefer" allow fallback.
-func configTLS(settings map[string]string, thisHost string, parseConfigOptions ParseConfigOptions) ([]*tls.Config, error) {
+func (c *Config) configTLS(settings map[string]string, thisHost string, parseConfigOptions ParseConfigOptions) ([]*tls.Config, error) {
 	host := thisHost
 	sslmode := settings["sslmode"]
 	sslrootcert := settings["sslrootcert"]
 	sslcert := settings["sslcert"]
 	sslkey := settings["sslkey"]
+	if settings["sslcertmode"] == "disable" {
+		// Like libpq, do not read client certificate or key files in this mode.
+		sslcert, sslkey = "", ""
+	}
 	sslpassword := settings["sslpassword"]
 	sslsni := settings["sslsni"]
 	sslnegotiation := settings["sslnegotiation"]
@@ -908,31 +877,13 @@ func configTLS(settings map[string]string, thisHost string, parseConfigOptions P
 	}
 
 	if sslrootcert != "" {
-		var caCertPool *x509.CertPool
-
-		if sslrootcert == "system" {
-			var err error
-
-			caCertPool, err = x509.SystemCertPool()
-			if err != nil {
-				return nil, fmt.Errorf("unable to load system certificate pool: %w", err)
-			}
-
-			sslmode = "verify-full"
-		} else {
-			caCertPool = x509.NewCertPool()
-
-			caPath := sslrootcert
-			caCert, err := os.ReadFile(caPath)
-			if err != nil {
-				return nil, fmt.Errorf("unable to read CA file: %w", err)
-			}
-
-			if !caCertPool.AppendCertsFromPEM(caCert) {
-				return nil, errors.New("unable to add CA to cert pool")
-			}
+		caCertPool, err := loadRootCAs(sslrootcert)
+		if err != nil {
+			return nil, err
 		}
-
+		if sslrootcert == "system" {
+			sslmode = "verify-full"
+		}
 		tlsConfig.RootCAs = caCertPool
 		tlsConfig.ClientCAs = caCertPool
 	}
@@ -980,12 +931,27 @@ func configTLS(settings map[string]string, thisHost string, parseConfigOptions P
 				Roots:         tlsConfig.RootCAs,
 				Intermediates: x509.NewCertPool(),
 			}
+			// Without roots the chain is verified against the system roots.
+			// Anyone can get a certificate from a system-trusted CA for a
+			// host they control, so the host name must be verified too, as
+			// it is for sslrootcert=system. RootCAs is read here rather
+			// than in ParseConfig because it may be assigned afterwards.
+			if opts.Roots == nil {
+				opts.DNSName = tlsConfig.ServerName
+				if opts.DNSName == "" {
+					opts.DNSName = host
+				}
+			}
 			// Skip the first cert because it's the leaf. All others
 			// are intermediates.
 			for _, cert := range certs[1:] {
 				opts.Intermediates.AddCert(cert)
 			}
 			_, err := certs[0].Verify(opts)
+			var hostnameErr x509.HostnameError
+			if errors.As(err, &hostnameErr) {
+				return fmt.Errorf("sslmode=verify-ca without a root certificate uses the system roots and verifies the host name: %w", err)
+			}
 			return err
 		}
 	case "verify-full":
@@ -999,57 +965,41 @@ func configTLS(settings map[string]string, thisHost string, parseConfigOptions P
 	}
 
 	if sslcert != "" && sslkey != "" {
-		buf, err := os.ReadFile(sslkey)
+		// Retain the directory used at parse time, while still following symlinks
+		// on each load so certificate rotation can replace their targets.
+		var err error
+		sslcert, err = filepath.Abs(sslcert)
 		if err != nil {
-			return nil, fmt.Errorf("unable to read sslkey: %w", err)
+			return nil, fmt.Errorf("unable to resolve sslcert: %w", err)
 		}
-		block, _ := pem.Decode(buf)
-		if block == nil {
-			return nil, errors.New("failed to decode sslkey")
+		sslkey, err = filepath.Abs(sslkey)
+		if err != nil {
+			return nil, fmt.Errorf("unable to resolve sslkey: %w", err)
 		}
-		var pemKey []byte
-		var decryptedKey []byte
-		var decryptedError error
-		// If PEM is encrypted, attempt to decrypt using pass phrase
-		if x509.IsEncryptedPEMBlock(block) {
-			// Attempt decryption with pass phrase
-			// NOTE: only supports RSA (PKCS#1)
-			if sslpassword != "" {
-				decryptedKey, decryptedError = x509.DecryptPEMBlock(block, []byte(sslpassword)) //nolint:ineffassign
-			}
-			// if sslpassword not provided or has decryption error when use it
-			// try to find sslpassword with callback function
-			if sslpassword == "" || decryptedError != nil {
-				if parseConfigOptions.GetSSLPassword != nil {
-					sslpassword = parseConfigOptions.GetSSLPassword(context.Background())
-				}
-				if sslpassword == "" {
-					return nil, fmt.Errorf("unable to find sslpassword")
-				}
-			}
-			decryptedKey, decryptedError = x509.DecryptPEMBlock(block, []byte(sslpassword))
-			// Should we also provide warning for PKCS#1 needed?
-			if decryptedError != nil {
-				return nil, fmt.Errorf("unable to decrypt key: %w", decryptedError)
+
+		// Read the key & cert so
+		//  (a) we can provide error feedback now and
+		//  (b) invoke the GetSSLPassword callback once if necessary
+		_, resolvedPassword, err := loadClientCertificate(sslcert, sslkey, sslpassword, parseConfigOptions)
+		if err != nil {
+			return nil, err
+		}
+
+		if c.clientCertificateLoaders == nil {
+			c.clientCertificateLoaders = make(map[*tls.Config]func(*tls.CertificateRequestInfo) (*tls.Certificate, error))
+		}
+		c.clientCertificateLoaders[tlsConfig] = func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, _, err := loadClientCertificate(sslcert, sslkey, resolvedPassword, ParseConfigOptions{})
+			if err != nil {
+				return nil, err
 			}
 
-			pemBytes := pem.Block{
-				Type:  "RSA PRIVATE KEY",
-				Bytes: decryptedKey,
+			// Same check crypto/tls provides when passing certs through config.Certificates
+			if cri != nil && cri.SupportsCertificate(&cert) != nil {
+				return new(tls.Certificate), nil
 			}
-			pemKey = pem.EncodeToMemory(&pemBytes)
-		} else {
-			pemKey = pem.EncodeToMemory(block)
+			return &cert, nil
 		}
-		certfile, err := os.ReadFile(sslcert)
-		if err != nil {
-			return nil, fmt.Errorf("unable to read cert: %w", err)
-		}
-		cert, err := tls.X509KeyPair(certfile, pemKey)
-		if err != nil {
-			return nil, fmt.Errorf("unable to load cert: %w", err)
-		}
-		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 
 	// Set Server Name Indication (SNI), if enabled by connection parameters.
@@ -1068,6 +1018,168 @@ func configTLS(settings map[string]string, thisHost string, parseConfigOptions P
 		return []*tls.Config{tlsConfig}, nil
 	default:
 		panic("BUG: bad sslmode should already have been caught")
+	}
+}
+
+func loadRootCAs(path string) (*x509.CertPool, error) {
+	if path == "system" {
+		roots, err := x509.SystemCertPool()
+		if err != nil {
+			return nil, fmt.Errorf("unable to load system certificate pool: %w", err)
+		}
+		return roots, nil
+	}
+	pem, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("unable to read CA file: %w", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, errors.New("unable to add CA to cert pool")
+	}
+	return roots, nil
+}
+
+// loadClientCertificate reads sslcert and sslkey and returns the pair, along
+// with the password that decrypted the key (empty when the key is not
+// encrypted). When the key is encrypted and sslpassword does not decrypt it,
+// parseConfigOptions.GetSSLPassword is asked for one.
+func loadClientCertificate(sslcert, sslkey, sslpassword string, parseConfigOptions ParseConfigOptions) (tls.Certificate, string, error) {
+	buf, err := os.ReadFile(sslkey)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("unable to read sslkey: %w", err)
+	}
+	block, _ := pem.Decode(buf)
+	if block == nil {
+		return tls.Certificate{}, "", errors.New("failed to decode sslkey")
+	}
+	var pemKey []byte
+	var decryptedKey []byte
+	var decryptedError error
+	// If PEM is encrypted, attempt to decrypt using pass phrase
+	if x509.IsEncryptedPEMBlock(block) {
+		// Attempt decryption with pass phrase
+		if sslpassword != "" {
+			decryptedKey, decryptedError = x509.DecryptPEMBlock(block, []byte(sslpassword)) //nolint:ineffassign
+		}
+		// if sslpassword not provided or has decryption error when use it
+		// try to find sslpassword with callback function
+		if sslpassword == "" || decryptedError != nil {
+			if parseConfigOptions.GetSSLPassword != nil {
+				sslpassword = parseConfigOptions.GetSSLPassword(context.Background())
+			}
+			if sslpassword == "" {
+				return tls.Certificate{}, "", fmt.Errorf("unable to find sslpassword")
+			}
+		}
+		decryptedKey, decryptedError = x509.DecryptPEMBlock(block, []byte(sslpassword))
+		if decryptedError != nil {
+			return tls.Certificate{}, "", fmt.Errorf("unable to decrypt key: %w", decryptedError)
+		}
+
+		pemBytes := pem.Block{
+			// Preserve the old loader's tolerance of non-key PEM labels.
+			// X509KeyPair determines the key format from the decrypted DER.
+			Type:  "PRIVATE KEY",
+			Bytes: decryptedKey,
+		}
+		pemKey = pem.EncodeToMemory(&pemBytes)
+	} else {
+		// Hand over the whole file rather than the first block: X509KeyPair
+		// skips blocks that are not a key, so a combined key+certificate file
+		// works whatever order it is written in.
+		pemKey = buf
+	}
+	certfile, err := os.ReadFile(sslcert)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("unable to read cert: %w", err)
+	}
+	cert, err := tls.X509KeyPair(certfile, pemKey)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("unable to load cert: %w", err)
+	}
+	return cert, sslpassword, nil
+}
+
+type sslCertState struct {
+	requested bool
+	sent      bool
+}
+
+// checkRequired verifies the required certificate exchange during connection startup.
+// In require mode, a nil state means that no TLS connection was made.
+func (s *sslCertState) checkRequired() error {
+	if s == nil || !s.requested {
+		return &sslCertModeError{msg: "server did not request an SSL certificate"}
+	}
+	if !s.sent {
+		return &sslCertModeError{msg: "server accepted connection without a valid SSL certificate"}
+	}
+	return nil
+}
+
+// prepareTLSConfigForConnect prepares certificate reloading and sslcertmode for one connection.
+// In require mode, the returned state must be checked before accepting AuthenticationOk or ReadyForQuery.
+// Configs may be shared by concurrent connection attempts, so any callback state must
+// belong to a clone made for this attempt, not the original config.
+func (c *Config) prepareTLSConfigForConnect(config *tls.Config) (*tls.Config, *sslCertState) {
+	if c.SSLCertMode != "disable" && config.Certificates == nil && config.GetClientCertificate == nil {
+		if loader := c.clientCertificateLoaders[config]; loader != nil {
+			config = config.Clone()
+			config.GetClientCertificate = loader
+		}
+	}
+	return applySSLCertMode(config, c.SSLCertMode)
+}
+
+// applySSLCertMode keeps the certificate exchange state local to one handshake.
+func applySSLCertMode(config *tls.Config, mode string) (*tls.Config, *sslCertState) {
+	switch mode {
+	case "disable":
+		config = config.Clone()
+		config.Certificates = nil
+		config.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return new(tls.Certificate), nil
+		}
+		return config, nil
+	case "require":
+		state := new(sslCertState)
+		original := config
+		config = config.Clone()
+		// Resumed sessions skip the certificate exchange and its callback.
+		config.ClientSessionCache = nil
+		config.GetClientCertificate = func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			state.requested = true
+			var cert *tls.Certificate
+			var err error
+			if original.GetClientCertificate != nil {
+				cert, err = original.GetClientCertificate(cri)
+			} else {
+				// Preserve crypto/tls's default certificate selection, including its
+				// signature scheme and acceptable CA checks.
+				cert = new(tls.Certificate)
+				for i := range original.Certificates {
+					if cri.SupportsCertificate(&original.Certificates[i]) == nil {
+						cert = &original.Certificates[i]
+						break
+					}
+				}
+			}
+			state.sent = err == nil && cert != nil && len(cert.Certificate) > 0
+			return cert, err
+		}
+		return config, state
+	default:
+		return config, nil
+	}
+}
+
+func parseSSLCertMode(s string) (string, error) {
+	switch s {
+	case "disable", "allow", "require":
+		return s, nil
+	default:
+		return "", fmt.Errorf("unknown sslcertmode value: %v", s)
 	}
 }
 

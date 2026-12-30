@@ -23,13 +23,33 @@ profile:
 	$(DRUN) go test $(LDFLAGS) -test.benchmem -bench $(BENCHMARK) ./benchmark/ $(ARGS) -cpuprofile cpu.out -v
 	$(DRUN) go test $(LDFLAGS) -test.benchmem -bench $(BENCHMARK) ./benchmark/ $(ARGS) -c
 
-test:
+test: check-generated
 	$(DRUN) go test $(LDFLAGS) ./ -run $(TEST) -timeout 10s $(ARGS) -v
 
-# Full test suite including the heavy iteration-count suites that the standard
-# `proof audit` skips (property-based, reference-oracle, fuzz-harness coverage).
-# Run this in the dedicated CI fuzz job or locally before a release.
-test-full:
+# Compare against pristine Go source before any instrumentation.
+.PHONY: check-generated check-coverage test-full
+check-generated:
+	@set -eu; work=$$(mktemp -d); trap 'rm -r "$$work"' EXIT; \
+	mkdir -p "$$work/internal/eachkey"; \
+	cp internal/eachkey/eachkey.go.tmpl "$$work/internal/eachkey/"; \
+	go build -o "$$work/generate" ./internal/eachkey; \
+	mkdir "$$work/missing"; \
+	status=0; (cd "$$work/missing" && ../generate) 2>"$$work/diagnostic" || status=$$?; \
+	test "$$status" = 1 && test -s "$$work/diagnostic" && test ! -e "$$work/missing/eachkey.go" || { echo "unexpected generator failure behavior"; exit 1; }; \
+	(cd "$$work" && ./generate); \
+	diff -u eachkey.go "$$work/eachkey.go"
+
+# Check each build independently so a hit in one cannot mask a miss in another.
+check-coverage:
+	@set -eu; work=$$(mktemp -d); trap 'rm -r "$$work"' EXIT; \
+	for tag in "" appengine appenginevm tinygo; do \
+		echo "Go statement coverage ($${tag:-default})"; \
+		go test -count=1 -tags="$$tag" -coverprofile="$$work/unit.cover" ./...; \
+		awk -f proof/check-coverage.awk "$$work/unit.cover"; \
+	done
+
+# Run the full suite under the race detector separately from Proof instrumentation.
+test-full: check-generated check-coverage
 	go test ./... -count=1 -race -timeout 5m
 
 # Structure-aware JSON fuzzer (grammar-based, far faster than generic

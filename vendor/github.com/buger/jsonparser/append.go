@@ -6,11 +6,14 @@ package jsonparser
 // does not exist, Append creates it as a single-element array using Set's
 // auto-vivification behavior.
 //
-// SYS-REQ-009, SYS-REQ-110
+// SYS-REQ-009, SYS-REQ-110, SYS-REQ-118
 func Append(data []byte, value []byte, keys ...string) ([]byte, error) {
-	_, dataType, startOffset, endOffset, err := internalGet(data, keys...)
+	_, dataType, startOffset, endOffset, err := lookupValue(DefaultConfig, data, keys, true)
+	if err == MalformedJsonError {
+		return nil, MalformedArrayError
+	}
 	if err != nil {
-		if err != KeyPathNotFoundError || len(keys) == 0 {
+		if err != KeyPathNotFoundError {
 			return nil, err
 		}
 
@@ -22,16 +25,13 @@ func Append(data []byte, value []byte, keys ...string) ([]byte, error) {
 		return Set(data, arrayValue, keys...)
 	}
 
-	if dataType != Array {
+	if dataType != Array || !mutationPrefix(DefaultConfig, data[startOffset:endOffset], afterValue) {
 		return nil, MalformedArrayError
 	}
 
 	closeOffset := endOffset - 1
-	if closeOffset <= startOffset || closeOffset >= len(data) || data[closeOffset] != ']' {
-		return nil, MalformedArrayError
-	}
-
-	hasElements := nextToken(data[startOffset+1:closeOffset]) != -1
+	// The complete array check excludes a final comma.
+	hasElements := lastToken(data[startOffset+1:closeOffset]) >= 0
 	extraSpace := len(value)
 	if hasElements {
 		extraSpace++

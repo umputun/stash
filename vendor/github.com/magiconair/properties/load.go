@@ -5,6 +5,7 @@
 package properties
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -156,6 +157,10 @@ func (l *Loader) LoadURL(url string) (*Properties, error) {
 }
 
 func (l *Loader) loadBytes(buf []byte, enc Encoding) (*Properties, error) {
+	// Strip a leading UTF-8 BOM so Windows-edited property files load cleanly.
+	if enc == UTF8 || enc == utf8Default {
+		buf = bytes.TrimPrefix(buf, []byte{0xEF, 0xBB, 0xBF})
+	}
 	p, err := parse(convert(buf, enc))
 	if err != nil {
 		return nil, err
@@ -291,7 +296,8 @@ func must(p *Properties, err error) *Properties {
 // with an empty string. Malformed expressions like "${ENV_VAR" will
 // be reported as error.
 func expandName(name string) (string, error) {
-	return expand(name, []string{}, "${", "}", make(map[string]string))
+	work := maxExpansionWork
+	return expand(name, []string{}, "${", "}", make(map[string]string), &work)
 }
 
 // Interprets a byte buffer either as an ISO-8859-1 or UTF-8 encoded string.

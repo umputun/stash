@@ -378,21 +378,34 @@ parseValueLoop:
 func parseRange(buf *bytes.Buffer) (string, error) {
 	s := &bytes.Buffer{}
 
-	boundSepRead := false
+	inRange := false
+	inQuotes := false
+	escaped := false
 	for {
 		r, _, err := buf.ReadRune()
 		if err != nil {
 			return "", err
 		}
 
-		switch r {
-		case ',', '}':
-			if r == ',' && !boundSepRead {
-				boundSepRead = true
-				break
+		switch {
+		case escaped:
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == '"':
+			inQuotes = !inQuotes
+		case !inQuotes:
+			switch r {
+			case '[', '(':
+				inRange = true
+			case ']', ')':
+				inRange = false
+			case ',', '}':
+				if !inRange {
+					buf.UnreadRune()
+					return s.String(), nil
+				}
 			}
-			buf.UnreadRune()
-			return s.String(), nil
 		}
 
 		s.WriteRune(r)
