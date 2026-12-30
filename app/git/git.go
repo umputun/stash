@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -138,10 +139,6 @@ func New(cfg Config) (*Store, error) {
 	if cfg.URL != "" && cfg.Remote == "" {
 		cfg.Remote = "origin"
 	}
-	// go-git parses the url again on each use, and the parse error prints it with its password
-	if _, err := url.Parse(cfg.URL); err != nil && strings.Contains(cfg.URL, "://") {
-		return nil, errors.New("invalid git remote url, not shown as it may hold a password")
-	}
 
 	s := &Store{cfg: cfg, decrypt: make(chan struct{}, maxConcurrentDecrypt)}
 	if err := s.initRepo(); err != nil {
@@ -174,6 +171,10 @@ func (s *Store) initRepo() error {
 // cloneRemote clones the configured branch from URL. An empty remote gets a fresh local
 // repository with the remote added, so the first push creates the branch.
 func (s *Store) cloneRemote() error {
+	// the parse error prints the url with its password
+	if _, err := transport.NewEndpoint(s.cfg.URL); err != nil {
+		return errors.New("invalid git remote url, not shown as it may hold a password")
+	}
 	auth, err := s.auth(s.cfg.URL)
 	if err != nil {
 		return err
@@ -244,17 +245,13 @@ func (s *Store) ensureRemote() error {
 	return nil
 }
 
-// redactURL returns the remote URL for a message, with its password hidden.
-// Paths and scp-style SSH remotes (git@host:path) are not URLs and hold no password.
+// urlPassword matches a remote URL up to the end of its password, also when the scheme is missing
+// or the password has characters that break url parsing.
+var urlPassword = regexp.MustCompile(`^(?:([^:/@]+://[^:/@]*:)|([^:/@]+:)[^/]).*@`)
+
+// redactURL hides the password in a remote URL for messages.
 func (s *Store) redactURL(remoteURL string) string {
-	if !strings.Contains(remoteURL, "://") {
-		return remoteURL
-	}
-	u, err := url.Parse(remoteURL)
-	if err != nil {
-		return "<invalid url>"
-	}
-	return u.Redacted()
+	return urlPassword.ReplaceAllString(remoteURL, "${1}${2}xxxxx@")
 }
 
 // auth returns the SSH key auth for remoteURL, nil without a configured key (go-git then

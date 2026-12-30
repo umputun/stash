@@ -224,7 +224,7 @@ func TestCached_Close(t *testing.T) {
 }
 
 func TestCached_FailedWriteDropsEntry(t *testing.T) {
-	// a write can reach the database and still return an error, when the reply is lost
+	// a write whose reply was lost left the previous value cached
 	setup := func(t *testing.T) (cached *Cached, failed context.Context) {
 		t.Helper()
 		underlying, err := New(t.TempDir() + "/test.db")

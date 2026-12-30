@@ -1922,6 +1922,18 @@ func TestStore_RemoteURL(t *testing.T) {
 		assert.NotContains(t, err.Error(), "secret1")
 	})
 
+	t.Run("existing repo with a url that does not parse opens", func(t *testing.T) {
+		remoteURL := "https://bob:secret1@example.com:port/r.git"
+		path := filepath.Join(t.TempDir(), ".history")
+		st, err := New(Config{Path: path})
+		require.NoError(t, err)
+		_, err = st.repo.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{remoteURL}})
+		require.NoError(t, err)
+
+		_, err = New(Config{Path: path, URL: remoteURL})
+		require.NoError(t, err)
+	})
+
 	t.Run("errors hide the password of the url", func(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -2031,7 +2043,10 @@ func TestStore_RedactURL(t *testing.T) {
 		{name: "ssh url", url: "ssh://git@example.com/r.git", want: "ssh://git@example.com/r.git"},
 		{name: "scp-style ssh", url: "git@example.com:user/r.git", want: "git@example.com:user/r.git"},
 		{name: "local path", url: "/srv/git/r.git", want: "/srv/git/r.git"},
-		{name: "does not parse", url: "https://bob:sec%ret@example.com/r.git", want: "<invalid url>"},
+		{name: "port without credentials", url: "https://example.com:8443/r.git", want: "https://example.com:8443/r.git"},
+		{name: "does not parse", url: "https://bob:sec%ret@example.com/r.git", want: "https://bob:xxxxx@example.com/r.git"},
+		{name: "separators in password", url: "https://bob:1/2#3@4@example.com/r.git", want: "https://bob:xxxxx@example.com/r.git"},
+		{name: "missing scheme", url: "bob:secret@example.com/r.git", want: "bob:xxxxx@example.com/r.git"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
