@@ -5,13 +5,15 @@ import "unicode/utf8"
 type parser struct {
 	format  func(spec, flag byte) error
 	literal func(byte) error
+	lax     bool
 }
 
 func (p *parser) parse(fmt string) error {
 	const (
 		initial = iota
 		percent
-		flagged
+		colon
+		dash
 		modified
 	)
 
@@ -25,45 +27,61 @@ func (p *parser) parse(fmt string) error {
 			if b == '%' {
 				state = percent
 				start = i
+				flag = 0
 				continue
 			}
 			err = p.literal(b)
 
 		case percent:
-			if b == '-' || b == ':' {
-				state = flagged
-				flag = b
+			if b == ':' {
+				state = colon
+				continue
+			}
+			if b == '-' {
+				state = dash
+				flag = '-'
 				continue
 			}
 			if b == 'E' || b == 'O' {
 				state = modified
 				modifier = b
-				flag = 0
 				continue
 			}
 			err = p.format(b, 0)
 			state = initial
 
-		case flagged:
+		case colon:
+			if b == 'z' {
+				err = p.format('z', ':')
+			} else {
+				err = formatError{}
+			}
+			state = initial
+
+		case dash:
 			if b == 'E' || b == 'O' {
 				state = modified
 				modifier = b
 				continue
 			}
-			err = p.format(b, flag)
+			err = p.directive(b, flag)
 			state = initial
 
 		case modified:
 			if okModifier(modifier, b) {
-				err = p.format(b, flag)
+				err = p.directive(b, flag)
 			} else {
-				err = p.literals(fmt[start : i+1])
+				err = formatError{}
 			}
 			state = initial
 		}
 
 		if err != nil {
 			if err, ok := err.(formatError); ok {
+				if p.lax {
+					p.literals(fmt[start : i+1])
+					continue
+				}
 				err.setDirective(fmt, start, i)
 				return err
 			}
@@ -75,6 +93,20 @@ func (p *parser) parse(fmt string) error {
 		return p.literals(fmt[start:])
 	}
 	return nil
+}
+
+func (p *parser) directive(spec, flag byte) error {
+	if flag == '-' {
+		switch spec {
+		case 'e':
+			spec = 'd'
+		case 'k':
+			spec = 'H'
+		case 'l':
+			spec = 'I'
+		}
+	}
+	return p.format(spec, flag)
 }
 
 func (p *parser) literals(literal string) error {

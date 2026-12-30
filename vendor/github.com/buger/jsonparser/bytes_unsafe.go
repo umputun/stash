@@ -1,38 +1,29 @@
-// +build !appengine,!appenginevm, !tinygo
+// +build !appengine,!appenginevm,!tinygo
 
-// SYS-REQ-001, SYS-REQ-013, SYS-REQ-014: unsafe build-tag byte utilities
 package jsonparser
 
 import (
 	"reflect"
+	"runtime"
 	"strconv"
 	"unsafe"
-	"runtime"
 )
 
-//
-// The reason for using *[]byte rather than []byte in parameters is an optimization. As of Go 1.6,
-// the compiler cannot perfectly inline the function when using a non-pointer slice. That is,
-// the non-pointer []byte parameter version is slower than if its function body is manually
-// inlined, whereas the pointer []byte version is equally fast to the manually inlined
-// version. Instruction count in assembly taken from "go tool compile" confirms this difference.
-//
-// TODO: Remove hack after Go 1.7 release
-//
-func equalStr(b *[]byte, s string) bool {
-	return *(*string)(unsafe.Pointer(b)) == s
-}
-
+// SYS-REQ-013, SYS-REQ-117
 func parseFloat(b *[]byte) (float64, error) {
 	return strconv.ParseFloat(*(*string)(unsafe.Pointer(b)), 64)
 }
 
 // A hack until issue golang/go#2632 is fixed.
 // See: https://github.com/golang/go/issues/2632
+// SYS-REQ-001, SYS-REQ-008, SYS-REQ-011
 func bytesToString(b *[]byte) string {
 	return *(*string)(unsafe.Pointer(b))
 }
 
+// StringToBytes returns the bytes of s. Treat the result as read-only
+// because some builds share the underlying storage with s.
+// SYS-REQ-011
 func StringToBytes(s string) []byte {
 	b := make([]byte, 0, 0)
 	bh := (*reflect.SliceHeader)(unsafe.Pointer(&b))

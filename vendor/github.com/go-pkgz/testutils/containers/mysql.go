@@ -24,6 +24,7 @@ type MySQLTestContainer struct {
 
 // NewMySQLTestContainer creates a new MySQL test container with default settings
 func NewMySQLTestContainer(ctx context.Context, t *testing.T) *MySQLTestContainer {
+	t.Helper()
 	return NewMySQLTestContainerWithDB(ctx, t, "test")
 }
 
@@ -35,6 +36,7 @@ func NewMySQLTestContainerE(ctx context.Context) (*MySQLTestContainer, error) {
 
 // NewMySQLTestContainerWithDB creates a new MySQL test container with a specific database name
 func NewMySQLTestContainerWithDB(ctx context.Context, t *testing.T, dbName string) *MySQLTestContainer {
+	t.Helper()
 	mc, err := NewMySQLTestContainerWithDBE(ctx, dbName)
 	require.NoError(t, err)
 	return mc
@@ -61,30 +63,15 @@ func NewMySQLTestContainerWithDBE(ctx context.Context, dbName string) (*MySQLTes
 		).WithDeadline(time.Minute),
 	}
 
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
+	started, err := startMapped(ctx, &req, "mysql", "3306")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create mysql container: %w", err)
-	}
-
-	host, err := container.Host(ctx)
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get container host: %w", err)
-	}
-
-	port, err := container.MappedPort(ctx, "3306")
-	if err != nil {
-		_ = container.Terminate(ctx)
-		return nil, fmt.Errorf("failed to get mapped port: %w", err)
+		return nil, err
 	}
 
 	return &MySQLTestContainer{
-		Container: container,
-		Host:      host,
-		Port:      nat.Port(port.String()),
+		Container: started.container,
+		Host:      started.host,
+		Port:      nat.Port(started.port.String()),
 		User:      defaultUser,
 		Password:  defaultPassword,
 		Database:  dbName,

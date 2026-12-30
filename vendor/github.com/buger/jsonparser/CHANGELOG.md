@@ -1,5 +1,162 @@
 # Changelog
 
+## [v1.8.0] — 2026-12-27
+
+This release fixes path selection and updates when object names repeat,
+and brings empty-name lookups in streaming reads in line with `Get`.
+Existing function signatures and array callback offsets are unchanged.
+
+### Compatibility
+
+- `Get` returns the new `UnescapedControlCharacterError` for a raw control
+  byte in a selected string. Direct `ParseString` calls return
+  `MalformedValueError` for the same bytes. Escaped controls remain valid (#307).
+- Use unsigned decimal indexes such as `[1]` for arrays. Signed selectors
+  such as `[+1]` and `[-0]` remain literal names on objects.
+
+### Performance
+
+- Key searches skip runs of value bytes with a lookup table. The scan
+  still stops at closing brackets so edits can reject an unmatched one (#318).
+- The parser scans ordinary double-quoted text eight bytes at a time
+  when checking container boundaries. Edits check each key and its colon
+  together and still validate preceding members and enclosing delimiters.
+- Three deletions from the medium fixture took about the same time as
+  in v1.7.0, with three allocations. Traversing two arrays in the large
+  fixture took 6–18% less time across two benchmark runs.
+- The medium `EachKey` and `ObjectEach` struct benchmarks now allocate
+  272 bytes in nine allocations, down from 400 bytes in ten.
+
+See the [benchmark results and reproduction commands](benchmark/README.md).
+
+### Fixes
+
+- `Get` and array iteration now reject a selected array or object if a
+  nested container has the wrong closing delimiter. For example, `[{"x":1]`
+  returns `MalformedArrayError`. Lookup can still retrieve a complete child
+  from an unfinished parent or skip an unrelated damaged sibling.
+- Paths with repeated array indexes now use an explicit stack. If an
+  indexed element lacks the requested field, lookup can resume at a later
+  duplicate parent while keeping the original byte offsets.
+
+- With duplicate object names, `Get`, `Set` and `DeleteFound` now select
+  the first complete path when a literal key like `"[0]"` precedes a
+  matching array. In `{"a":{"[0]":0},"a":[{"c":1}]}`, the path
+  `"a", "[0]", "c"` selects `1`. Previously lookup missed it and an edit
+  could change the earlier object instead.
+
+- `ReaderParser.Get` and `GetString` find a member whose name is the empty
+  string, as in `{"":1}`. They reported it as missing, unlike `Get` (#316).
+- Edits check the JSON prefix before a target. This changes behavior on
+  malformed input. For example, editing `b` in `{"a":"b":"c"}` now
+  fails. Leading garbage no longer authorizes a deletion. Deleting from
+  an unfinished object leaves the input unchanged even if a comma follows
+  the selected value. These prefix checks apply only to edits.
+- `Append` checks every element of an existing target array before writing.
+  A missing separator inside an earlier element now prevents the append.
+- Indexed edits reject mismatched array and object delimiters. A bracket
+  inside a damaged object can no longer authorize a write. Reads still
+  return a complete element before a later error.
+- Creating a missing path with `Set` or `Append` replaces a final comma
+  instead of adding a second one. Direct `Append` rejects a target array
+  with a trailing comma and returns `MalformedArrayError`.
+
+- `Set` escapes new object names and preserves siblings when creating a
+  literal key such as `[typescript]` (#304, #311, #312). It reports an
+  error when truncated input leaves no safe insertion point.
+- Indexed lookups and updates continue past duplicate members that cannot
+  satisfy the full path (#308). Deleting from an unclosed array leaves
+  the input unchanged. The same holds for a final member followed only by
+  whitespace in an unfinished object.
+- Wildcard scans and writes continue past missing inner paths (#309, #313).
+  Writes stay in the selected array when a later parent has the same name.
+  Multi-path scans no longer treat strings containing array text as arrays.
+- Appending to an `ObjectEach` callback key cannot overwrite the next field
+  (#310). The iterator now rejects a trailing comma (#314) and uses
+  `MalformedObjectError` for a missing closing brace (#306).
+- Number grammar and container counts have new regression tests (#305).
+  Iterators now reject joined numeric tokens such as `[1;2]` before
+  reporting a successful value. Invalid integer syntax returns
+  `MalformedValueError` (#306), including fractions and exponents that
+  follow an oversized digit sequence in `ParseInt`, `GetInt` and `GetUint64`.
+- Array callbacks now receive an element lookup error even when the token
+  starts immediately after a comma. An absent element has no callback.
+  `ArrayEachErr` includes the error callback in its count.
+- `Unescape` works when the output starts inside the input buffer.
+
+### Documentation
+
+- Documented the existing array callback offsets. For a successful string
+  callback, subtract one to locate the first byte of the raw text (#317).
+
+### Thanks to our contributors
+
+- @danish293 fixed key escaping, duplicate-name lookup and callback key
+  handling, and contributed wildcard regression cases (#304, #308, #310, #313).
+- @AmmarBasha2011 added number tests, improved error reporting and caught
+  unescaped control characters in strings (#305, #306, #307).
+- @waw666waw666 fixed wildcard traversal across missing fields (#309).
+- @Boulea7 reported the bracketed-key problem, and @wangentong50-cmyk
+  fixed it and added a compiled-path regression test (#311, #312).
+- @wissaaamm fixed trailing-comma handling in `ObjectEach` (#314).
+- @Advaita-G fixed streaming lookups for empty names and reported the
+  callback offset ambiguity (#316, #317).
+- @g4lb contributed the key-scan lookup table and benchmarks (#318).
+
+## [v1.7.0] — 2026-12-14
+
+This release fixes cases where an update could affect the wrong JSON field.
+Existing function signatures and float overflow behavior are unchanged.
+
+### Fixes
+
+- `Delete` now preserves neighboring fields when a key contains a backslash
+  or starts with a bracket. It resolves the full path when member names repeat
+  and stops at an unterminated child (#293, #300, #301).
+- Indexed lookups and writes stay within the selected array, even when a
+  sibling contains an element at the requested index (#300, #301).
+- Fixed the regression test that blocked Debian packaging. `Set` still appends
+  one element when the requested index is beyond the array (#288, #290).
+- Removed an unsafe string comparison and fixed byte helper selection on
+  App Engine and TinyGo builds (#299, #301).
+
+### Float overflow
+
+Use `GetFloatWithRangeError` or `ParseFloatWithRangeError` to distinguish a
+number that overflows `float64` from malformed syntax (#296, #297, #301).
+For example, `-1e400` returns negative infinity and `OverflowFloatError`.
+`GetFloat` and `ParseFloat` still return zero and `MalformedValueError` on
+overflow. Existing callers need no changes.
+
+### Performance
+
+- `ReaderParser` grows its buffer less often. Reading a 1 MiB string with
+  a 1 KiB buffer target reduced total allocations from 542 MB to 4.2 MB
+  per lookup (#294).
+- `EachKey` took 90.5 µs to read 1,024 distinct array indexes, down from
+  2.58 ms. Requesting the same index 1,024 times took 24% longer and used
+  more memory. Leave paths unchanged until `EachKey` or `EachKeyErr` returns
+  (#291).
+- Improved string and block scanning (#295). The large payload benchmark
+  took 16.4 µs, down from 20.0 µs in v1.6.1.
+- `ParsePath` reserves less memory for paths with many separators (#289).
+- Added Go 1.27 benchmarks for `encoding/json/v2` (#292).
+
+See the [benchmark results and reproduction commands](benchmark/README.md).
+
+### Thanks to our contributors
+
+- @waw666waw666 and @simpleqt fixed key deletion and array lookups.
+  @AmmarBasha2011 tested the array fix and flagged a literal `"[0]"` key
+  that needed special handling.
+- @satta reported the Debian build failure and @official-burak fixed the test.
+- @joszamama reported float overflow and contributed the range error fix.
+- @tzh476 reduced path allocations and @zq9hlt0 improved streaming buffer growth.
+- @bboreham sped up string scanning and brought in @awly’s change to remove
+  the unsafe string comparison.
+- @veverkap added the Go 1.27 JSON benchmarks.
+- Tit Petric expanded the README’s API reference and clarified the iterator names.
+
 ## [v1.6.1] — 2026-07-29
 
 ### Covered by [ReqProof](https://reqproof.com) — L3 Assurance (123 requirements, 0 errors, 0 warnings)

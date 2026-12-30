@@ -40,6 +40,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials/endpointcreds/internal/client"
+	"github.com/aws/aws-sdk-go-v2/credentials/internal/attempttimeout"
 	"github.com/aws/smithy-go/middleware"
 )
 
@@ -175,6 +176,8 @@ func (p *Provider) getCredentials(ctx context.Context) (*client.GetCredentialsOu
 
 	return p.client.GetCredentials(ctx, &client.GetCredentialsInput{
 		AuthorizationToken: authToken,
+	}, func(options *client.Options) {
+		options.APIOptions = append(options.APIOptions, attempttimeout.AddMiddleware)
 	})
 }
 
@@ -197,6 +200,9 @@ func (p *Provider) resolveAuthToken() (string, error) {
 }
 
 var _ aws.CredentialProviderSource = (*Provider)(nil)
+
+// UsesRefreshLifecycle reports that this provider uses the credential refresh lifecycle.
+func (p *Provider) UsesRefreshLifecycle() bool { return true }
 
 // ProviderSources returns the credential chain that was used to construct this provider
 func (p *Provider) ProviderSources() []aws.CredentialSource {

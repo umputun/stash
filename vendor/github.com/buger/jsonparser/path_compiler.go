@@ -11,6 +11,17 @@ var (
 	errUnterminatedKey = errors.New("jsonparser: unterminated quoted key")
 )
 
+// A one-byte key and its separator need at least two bytes. Clamp
+// separator counts inflated by quoted keys or malformed input without
+// forcing a second allocation for deep paths.
+// SYS-REQ-114
+func pathHintCap(n, pathLen int) int {
+	if max := pathLen/2 + 1; n > max {
+		return max
+	}
+	return n
+}
+
 // ParsePath converts a JSONPath-style path into the path components accepted
 // by Get, Set, Delete, ArrayEach, and EachKey.
 // SYS-REQ-114
@@ -34,12 +45,11 @@ func ParsePath(jsonPath string) ([]string, error) {
 		return nil, errMalformedPath
 	}
 
-	// A path component is either a dot-delimited key or bracket notation.
-	// Counting both separators gives an exact capacity for ordinary paths and
-	// a safe upper bound for quoted keys containing dots or brackets.
-	parts := make([]string, 0, 1+strings.Count(jsonPath, ".")+strings.Count(jsonPath, "["))
+	// Count both dot-separated keys and bracket components.
+	parts := make([]string, 0, pathHintCap(1+strings.Count(jsonPath, ".")+strings.Count(jsonPath, "["), len(jsonPath)))
 
-	for pos := 0; pos < len(jsonPath); {
+	// Input is nonempty here. Each dot must be followed by a component.
+	for pos := 0; ; {
 		switch jsonPath[pos] {
 		case '.':
 			return nil, errMalformedPath
@@ -61,9 +71,6 @@ func ParsePath(jsonPath string) ([]string, error) {
 				}
 				pos++
 			}
-			if start == pos {
-				return nil, errMalformedPath
-			}
 			parts = append(parts, jsonPath[start:pos])
 		}
 
@@ -77,7 +84,7 @@ func ParsePath(jsonPath string) ([]string, error) {
 		}
 
 		if pos == len(jsonPath) {
-			break
+			return parts, nil
 		}
 		if jsonPath[pos] != '.' {
 			return nil, errMalformedPath
@@ -88,11 +95,6 @@ func ParsePath(jsonPath string) ([]string, error) {
 			return nil, errMalformedPath
 		}
 	}
-
-	if len(parts) == 0 {
-		return nil, errMalformedPath
-	}
-	return parts, nil
 }
 
 // SYS-REQ-114
@@ -157,7 +159,7 @@ func parseBracketPathComponent(path string, start int) (string, int, error) {
 }
 
 // CompiledPath stores a parsed path for repeated operations.
-// SYS-REQ-114
+// Documents: SYS-REQ-114
 type CompiledPath struct {
 	parts []string
 }
@@ -173,8 +175,7 @@ func CompilePath(jsonPath string) (CompiledPath, error) {
 }
 
 // Get resolves the compiled path in data.
-// Verifies: SYS-REQ-001 (Get)
-// SYS-REQ-114
+// SYS-REQ-001, SYS-REQ-114
 func (c CompiledPath) Get(data []byte) ([]byte, ValueType, int, error) {
 	return Get(data, c.parts...)
 }
@@ -192,8 +193,7 @@ func (c CompiledPath) GetInt(data []byte) (int64, error) {
 }
 
 // Set writes value at the compiled path.
-// Verifies: SYS-REQ-009 (Set)
-// SYS-REQ-114
+// SYS-REQ-009, SYS-REQ-114
 func (c CompiledPath) Set(data []byte, value []byte) ([]byte, error) {
 	return Set(data, value, c.parts...)
 }
@@ -204,7 +204,8 @@ func (c CompiledPath) Delete(data []byte) []byte {
 	return Delete(data, c.parts...)
 }
 
-// ArrayEach iterates over the array at the compiled path.
+// ArrayEach iterates over the array at the compiled path. Callback offsets
+// follow [ArrayEach] and refer to the original data.
 // SYS-REQ-114
 func (c CompiledPath) ArrayEach(data []byte, cb func([]byte, ValueType, int, error)) (int, error) {
 	return ArrayEach(data, cb, c.parts...)

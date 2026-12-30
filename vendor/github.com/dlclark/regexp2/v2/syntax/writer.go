@@ -67,6 +67,7 @@ type writer struct {
 	trackcount        int
 	caps              map[int]int
 	quickCaptureSlots []bool
+	ecma              bool
 }
 
 type dispatchInfo struct {
@@ -115,6 +116,7 @@ func (w *writer) codeFromTree(tree *RegexTree) (*Code, error) {
 		curChild int
 		capsize  int
 	)
+	w.ecma = tree.Options&ECMAScript != 0
 	// construct sparse capnum mapping if some numbers are unused
 
 	if tree.Capnumlist == nil || tree.Captop == len(tree.Capnumlist) {
@@ -143,7 +145,7 @@ func (w *writer) codeFromTree(tree *RegexTree) (*Code, error) {
 		w.emit1(Lazybranch, 0)
 
 		for {
-			if len(curNode.Children) == 0 {
+			if len(curNode.Children) == 0 || curNode.T == NtNestedloop {
 				if err := w.emitFragment(curNode.T, curNode, 0); err != nil {
 					return nil, err
 				}
@@ -193,8 +195,12 @@ func (w *writer) codeFromTree(tree *RegexTree) (*Code, error) {
 	//TODO: benchmark string prefixes
 	if prefix != nil && len(prefix.PrefixStr) > 0 && MaxPrefixSize > 0 {
 		if len(prefix.PrefixStr) > MaxPrefixSize {
-			// limit prefix changes to 10k
-			prefix.PrefixStr = prefix.PrefixStr[:MaxPrefixSize]
+			// Keep the portion encountered first in the search direction.
+			if rtl {
+				prefix.PrefixStr = prefix.PrefixStr[len(prefix.PrefixStr)-MaxPrefixSize:]
+			} else {
+				prefix.PrefixStr = prefix.PrefixStr[:MaxPrefixSize]
+			}
 		}
 		bmPrefix = newBmPrefix(prefix.PrefixStr, prefix.CaseInsensitive, rtl)
 	} else {
@@ -209,7 +215,7 @@ func (w *writer) codeFromTree(tree *RegexTree) (*Code, error) {
 		TrackCount:        w.trackcount,
 		Caps:              w.caps,
 		Capsize:           capsize,
-		CaptureSlotInUse:  captureSlotsInUse(w.emitted, capsize),
+		CaptureSlotInUse:  captureSlotsInUse(tree.Root, capsize, w.caps),
 		FcPrefix:          fcPrefix,
 		BmPrefix:          bmPrefix,
 		Anchors:           getAnchors(tree),
@@ -240,7 +246,7 @@ func AnalyzeLeftContext(n *RegexNode) int {
 		}
 	case NtStart:
 		return -1
-	case NtBol, NtBeginning, NtBoundary, NtNonboundary, NtECMABoundary, NtNonECMABoundary:
+	case NtBol, NtBeginning, NtBoundary, NtNonboundary, NtECMABoundary, NtASCIIBoundary, NtNonECMABoundary, NtNonASCIIBoundary:
 		need = 1
 	}
 
@@ -273,6 +279,13 @@ func (w *writer) emitFragment(nodetype NodeType, node *RegexNode, curIndex int) 
 
 	switch nodetype {
 	case NtConcatenate | BeforeChild, NtConcatenate | AfterChild, NtEmpty:
+
+	case NtResetCapture:
+		slot := w.mapCapnum(node.M)
+		if w.quickCaptureSlots != nil && !w.quickCaptureSlots[slot] {
+			break
+		}
+		w.emit1(ResetCapture, slot)
 
 	case NtAlternate | BeforeChild:
 		if sets, leaders, _, ok := w.getDispatchCandidates(node); ok {
@@ -369,7 +382,10 @@ func (w *writer) emitFragment(nodetype NodeType, node *RegexNode, curIndex int) 
 
 	case NtLoop | BeforeChild, NtLazyloop | BeforeChild:
 
-		if node.N < math.MaxInt32 || node.M > 1 {
+		// Counted loops distinguish required iterations from optional ones
+		// for RepeatMatcher's empty-iteration rejection (ECMAScript 2025
+		// §22.2.2.3.1, step 2.2), even when the upper bound is unbounded.
+		if node.N < math.MaxInt32 || node.M > 1 || w.ecma {
 			if node.M == 0 {
 				w.emit1(Nullcount, 0)
 			} else {
@@ -392,7 +408,7 @@ func (w *writer) emitFragment(nodetype NodeType, node *RegexNode, curIndex int) 
 		startJumpPos := w.curPos()
 		lazy := InstOp(nodetype - (NtLoop | AfterChild))
 
-		if node.N < math.MaxInt32 || node.M > 1 {
+		if node.N < math.MaxInt32 || node.M > 1 || w.ecma {
 			if node.N == math.MaxInt32 {
 				w.emit2(Branchcount+lazy, w.popInt(), math.MaxInt32)
 			} else {
@@ -481,6 +497,14 @@ func (w *writer) emitFragment(nodetype NodeType, node *RegexNode, curIndex int) 
 			}
 		}
 
+	case NtNestedloop:
+		child := node.Children[0]
+		chOrSet := int(child.Ch)
+		if child.Set != nil {
+			chOrSet = w.setCode(child.Set)
+		}
+		w.emitNestedloop(bits, int(child.T), chOrSet, child.M, child.N, node.M, node.N)
+
 	case NtMulti:
 		str := node.Str
 		if w.preconsumed[node] {
@@ -502,8 +526,20 @@ func (w *writer) emitFragment(nodetype NodeType, node *RegexNode, curIndex int) 
 	case NtRef:
 		w.emit1(InstOp(node.T|ntBits), w.mapCapnum(node.M))
 
-	case NtNothing, NtBol, NtEol, NtBoundary, NtNonboundary, NtECMABoundary, NtNonECMABoundary, NtBeginning, NtStart, NtEndZ, NtEnd, NtUpdateBumpalong:
+	case NtNothing, NtBol, NtEol, NtBoundary, NtNonboundary, NtBeginning, NtStart, NtEndZ, NtEnd, NtUpdateBumpalong:
 		w.emit(InstOp(node.T))
+
+	// The opcodes of these do not share their node types' numbers.
+	case NtASCIIBoundary:
+		w.emit(ASCIIBoundary)
+
+	case NtNonASCIIBoundary:
+		w.emit(NonASCIIBoundary)
+
+	case NtECMABoundary, NtNonECMABoundary:
+		// Ci tells the runner that IgnoreCase applies, which (with Unicode)
+		// adds to the word characters.
+		w.emit(InstOp(node.T) | bits&Ci)
 
 	case NtGrapheme:
 		w.emit(InstOp(node.T | ntBits))
@@ -513,6 +549,16 @@ func (w *writer) emitFragment(nodetype NodeType, node *RegexNode, curIndex int) 
 	}
 
 	return nil
+}
+
+func (w *writer) emitNestedloop(bits InstOp, operands ...int) {
+	if w.counting {
+		w.count += opcodeSize(Nestedloop)
+		w.trackcount += 2 // the runner reserves room for frames of 4, and this needs 6
+		return
+	}
+	w.emitted[w.curpos] = int(Nestedloop | bits)
+	w.curpos += 1 + copy(w.emitted[w.curpos+1:], operands)
 }
 
 func (w *writer) emitCapture(node *RegexNode) bool {
@@ -632,7 +678,16 @@ func (w *writer) stringCode(str []rune) int {
 		return 0
 	}
 
-	hash := string(str)
+	var hash string
+	if slices.ContainsFunc(str, isSurrogate) {
+		buf := &bytes.Buffer{}
+		for _, ch := range str {
+			writeRune(buf, ch)
+		}
+		hash = buf.String()
+	} else {
+		hash = string(str)
+	}
 	i, ok := w.stringhash[hash]
 	if !ok {
 		i = len(w.stringhash)

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 )
 
 type RegexOptions int32
@@ -21,6 +22,10 @@ const (
 	ECMAScript              RegexOptions = 0x0100 // "e"
 	RE2                     RegexOptions = 0x0200 // RE2 compat mode
 	Unicode                 RegexOptions = 0x0400 // "u"
+
+	// ungreedy is RE2's "U" flag, which swaps greedy and lazy quantifiers.
+	// It is only set from inside a pattern in RE2 mode.
+	ungreedy RegexOptions = 0x0800
 )
 
 func optionFromCode(ch rune) RegexOptions {
@@ -76,9 +81,11 @@ const (
 	ErrCaptureGroupOutOfRange     = "capture group number out of range"
 	ErrUnexpectedParen            = "unexpected )"
 	ErrMissingParen               = "missing closing )"
+	ErrNestingDepthExceeded       = "maximum nesting depth of %d exceeded"
 	ErrMissingBrace               = "missing closing }"
 	ErrInvalidRepeatOp            = "invalid nested repetition operator"
 	ErrMissingRepeatArgument      = "missing argument to repetition operator"
+	ErrQuantifiedAssertion        = "assertion cannot be quantified"
 	ErrConditionalExpression      = "illegal conditional (?(...)) expression"
 	ErrTooManyAlternates          = "too many | in (?()|)"
 	ErrUnrecognizedGrouping       = "unrecognized grouping construct: (%v"
@@ -102,11 +109,12 @@ const (
 	ErrTooFewHex                  = "insufficient hexadecimal digits"
 	ErrInvalidHex                 = "hex values may not be larger than 0x10FFFF"
 	ErrMalformedNameRef           = "malformed \\k<...> named back reference"
-	ErrBadClassInCharRange        = "cannot include class \\%v in character range"
+	ErrBadClassInCharRange        = "cannot include class \\%c in character range"
 	ErrShorthandClassInCharRange  = "cannot create range with shorthand escape sequence \\%v"
 	ErrUnterminatedBracket        = "unterminated [] set"
 	ErrSubtractionMustBeLast      = "a subtraction must be the last element in a character class"
 	ErrReversedCharRange          = "[%c-%c] range in reverse order"
+	ErrLoneBracket                = "lone %c must be escaped"
 )
 
 func (e ErrorCode) String() string {
@@ -122,6 +130,8 @@ type parser struct {
 
 	patternRaw string
 	pattern    []rune
+	// position of the last ":]" in pattern, 0 if there is none
+	lastNameEnd int
 
 	currentPos int
 
@@ -132,21 +142,38 @@ type parser struct {
 
 	caps     map[int]int
 	capnames map[string]int
+	// ECMAScript names can refer to multiple distinct capture slots.
+	namedCaptures  map[string][]int
+	duplicateNames bool
+	capturePaths   map[string][]captureAlternative
 
 	maintainCaptureOrder bool
 
 	capnumlist  []int
 	capnamelist []string
 
-	options         RegexOptions
-	optionsStack    []RegexOptions
-	ignoreNextParen bool
+	options           RegexOptions
+	optionsStack      []RegexOptions
+	maxNestingDepth   int
+	ignoreNextParen   bool
+	deferNestingCheck bool
+
+	keepNestedLoops bool // see nestedloop.go
+	hasExtension    bool // the pattern uses something that the target engine doesn't support
+}
+
+type captureAlternative struct {
+	group  int
+	branch int
 }
 
 type ParseOptions struct {
 	RegexOptions         RegexOptions
 	MaintainCaptureOrder bool
 	CodeGen              bool
+	// MaxNestingDepth limits group nesting and character class subtraction
+	// nesting independently. Nonpositive values select DefaultMaxNestingDepth.
+	MaxNestingDepth int
 }
 
 const (
@@ -154,10 +181,17 @@ const (
 	maxValueMod10     = math.MaxInt32 % 10
 )
 
-// Parse converts a regex string into a parse tree
+// DefaultMaxNestingDepth bounds recursive processing of groups and character class subtractions.
+const DefaultMaxNestingDepth = 10_000
+
+// Parse converts a regex string into a parse tree.
 func Parse(re string, op ParseOptions) (*RegexTree, error) {
+	if op.MaxNestingDepth <= 0 {
+		op.MaxNestingDepth = DefaultMaxNestingDepth
+	}
 	p := parser{
 		options:              op.RegexOptions,
+		maxNestingDepth:      op.MaxNestingDepth,
 		caps:                 make(map[int]int),
 		maintainCaptureOrder: op.MaintainCaptureOrder || (op.RegexOptions&ECMAScript) != 0,
 	}
@@ -168,6 +202,8 @@ func Parse(re string, op ParseOptions) (*RegexTree, error) {
 	}
 
 	p.reset(op.RegexOptions)
+	p.keepNestedLoops = op.RegexOptions&(RE2|ECMAScript) != 0
+	p.hasExtension = op.RegexOptions&RightToLeft != 0
 	root, err := p.scanRegex()
 
 	if err != nil {
@@ -190,9 +226,13 @@ func Parse(re string, op ParseOptions) (*RegexTree, error) {
 func (p *parser) setPattern(pattern string) {
 	p.patternRaw = pattern
 	p.pattern = make([]rune, 0, len(pattern))
+	p.lastNameEnd = 0
 
 	//populate our rune array to handle utf8 encoding
 	for _, r := range pattern {
+		if n := len(p.pattern); r == ']' && n > 0 && p.pattern[n-1] == ':' {
+			p.lastNameEnd = n - 1
+		}
 		p.pattern = append(p.pattern, r)
 	}
 }
@@ -216,9 +256,102 @@ func (p *parser) noteCaptureSlot(i, pos int) {
 	}
 }
 
+// checkCapturePath enforces ECMAScript 2025 §22.2.1.1's duplicate-name early
+// error using §22.2.1.4 MightBothParticipate: a common disjunction must separate
+// the declarations. Check the original grammar before reductions change it.
+// https://tc39.es/ecma262/2025/multipage/text-processing.html#sec-static-semantics-mightbothparticipate
+func (p *parser) checkCapturePath(name string, path []captureAlternative) error {
+	if len(p.namedCaptures[name]) < 2 {
+		return nil
+	}
+	if p.capturePaths == nil {
+		p.capturePaths = make(map[string][]captureAlternative)
+	}
+	// Declarations in each alternative are contiguous in source order. If
+	// any pair can participate together, an adjacent pair can too.
+	previous := p.capturePaths[name]
+	if len(previous) != 0 {
+		separated := false
+		for i := 0; i < len(previous) && i < len(path); i++ {
+			if previous[i].group != path[i].group {
+				break
+			}
+			if previous[i].branch != path[i].branch {
+				separated = true
+				break
+			}
+		}
+		if !separated {
+			return p.getErr(ErrDuplicateGroupName)
+		}
+	}
+	p.capturePaths[name] = append(previous[:0], path...)
+	return nil
+}
+
+// ECMAScript 2025 §22.2.2.7.2 BackreferenceMatcher selects the sole defined
+// capture among the named slots (step 1.6) and consumes nothing if none is
+// defined (step 1.7). Concatenating numeric references has the same effect.
+// https://tc39.es/ecma262/2025/multipage/text-processing.html#sec-backreferencematcher
+func (p *parser) namedReference(name string) *RegexNode {
+	slots := p.namedCaptures[name]
+	if !p.useOptionE() || len(slots) < 2 {
+		return newRegexNodeM(NtRef, p.options, p.captureSlotFromName(name))
+	}
+	node := newRegexNode(NtConcatenate, p.options)
+	for _, slot := range slots {
+		node.addChild(newRegexNodeM(NtRef, p.options, slot))
+	}
+	return node
+}
+
+// ECMAScript 2025 §22.2.2.3.1 RepeatMatcher, step 4, clears the quantified
+// atom's captures before each iteration. Resets stay distinct from references
+// so boolean compilation can omit unobserved slots; full compilation emits
+// a dedicated reset instruction with backtracking restore.
+// https://tc39.es/ecma262/2025/multipage/text-processing.html#sec-repeatmatcher
+func (p *parser) resetQuantifiedCaptures(atom *RegexNode) *RegexNode {
+	var slots []int
+	stack := []*RegexNode{atom}
+	for len(stack) > 0 {
+		node := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if node.T == NtCapture && node.M > 0 {
+			slots = append(slots, node.M)
+		}
+		stack = append(stack, node.Children...)
+	}
+	if len(slots) == 0 {
+		return atom
+	}
+	sequence := newRegexNode(NtConcatenate, atom.Options)
+	for _, slot := range slots {
+		sequence.addChild(newRegexNodeM(NtResetCapture, atom.Options, slot))
+	}
+	sequence.addChild(atom)
+	return sequence
+}
+
 func (p *parser) noteCaptureName(name string, pos int) error {
 	if p.capnames == nil {
 		p.capnames = make(map[string]int)
+	}
+	if p.useOptionE() {
+		// §22.2.1.3 CountLeftCapturingParensBefore assigns each declaration
+		// its own number in source order, including duplicate names. Keeping
+		// the first number in capnames is regexp2's static API lookup policy.
+		if p.namedCaptures == nil {
+			p.namedCaptures = make(map[string][]int)
+		}
+		slot := p.consumeAutocap()
+		p.noteCaptureSlot(slot, pos)
+		if _, ok := p.capnames[name]; !ok {
+			p.capnames[name] = slot
+		} else {
+			p.duplicateNames = true
+		}
+		p.namedCaptures[name] = append(p.namedCaptures[name], slot)
+		return nil
 	}
 
 	if _, ok := p.capnames[name]; !ok {
@@ -230,8 +363,6 @@ func (p *parser) noteCaptureName(name string, pos int) error {
 			p.capnames[name] = pos
 		}
 		p.capnamelist = append(p.capnamelist, name)
-	} else if p.useOptionE() {
-		return p.getErr(ErrDuplicateGroupName)
 	}
 	return nil
 }
@@ -331,6 +462,14 @@ func (p *parser) assignOrderedNameSlots() {
 	if p.capnames == nil {
 		p.capnames = make(map[string]int, p.capcount)
 	}
+	if p.useOptionE() {
+		for name, slots := range p.namedCaptures {
+			for _, slot := range slots {
+				p.capnamelist[slot] = name
+			}
+		}
+		return
+	}
 
 	for _, name := range names {
 		slot := p.capnames[name]
@@ -400,7 +539,20 @@ func (p *parser) countCaptures() error {
 			}
 
 		case '[':
-			_, _ = p.scanCharSet(false, true)
+			wasDeferred := p.deferNestingCheck
+			if err := p.skipCharSet(); err != nil {
+				return err
+			}
+			// In [a-[]()]] the capture scan historically resumed after the
+			// literal ]. Revisit just this class to keep capture numbering.
+			// Its remaining text can change prescan options, so only the
+			// full parse can reliably check nesting from here on.
+			if !wasDeferred && p.deferNestingCheck {
+				p.textto(pos + 1)
+				if err := p.skipCharSet(); err != nil {
+					return err
+				}
+			}
 
 		case ')':
 			if !p.emptyOptionsStack() {
@@ -408,6 +560,11 @@ func (p *parser) countCaptures() error {
 			}
 
 		case '(':
+			// The prescan also pushes options for references like (?(1)...)
+			// and (?P=name). Only the full parse can resolve a named condition.
+			isCondition := p.ignoreNextParen
+			p.ignoreNextParen = false
+			mayBeRef := p.isPythonNamedBackref() || (isCondition && p.mayBeConditionalReference())
 			if p.charsRight() >= 2 && p.rightChar(1) == '#' && p.rightChar(0) == '?' {
 				p.moveLeft()
 				_ = p.scanBlank()
@@ -475,21 +632,19 @@ func (p *parser) countCaptures() error {
 								// alternation construct: (?(foo)yes|no)
 								// ignore the next paren so we don't capture the condition
 								p.ignoreNextParen = true
-
-								// break from here so we don't reset ignoreNextParen
-								continue
 							}
 						}
 					}
 				} else {
-					if !p.useOptionN() && !p.ignoreNextParen {
+					if !p.useOptionN() && !isCondition {
 						p.noteCaptureSlot(p.consumeAutocap(), pos)
 					}
 				}
 			}
 
-			p.ignoreNextParen = false
-
+			if len(p.optionsStack) > p.maxNestingDepth && !mayBeRef && !p.deferNestingCheck {
+				return p.getErr(ErrNestingDepthExceeded, p.maxNestingDepth)
+			}
 		}
 	}
 
@@ -515,6 +670,11 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 	isQuant := false
 
 	p.startGroup(newRegexNodeMN(NtCapture, p.options, 0, -1))
+	var path []captureAlternative
+	if p.duplicateNames {
+		path = []captureAlternative{{}}
+	}
+	nextGroup := 0
 
 	for p.charsRight() > 0 {
 		wasPrevQuantifier := isQuant
@@ -534,6 +694,9 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 				if isStopperX(ch) && (ch != '{' || p.isTrueQuantifier()) {
 					break
 				}
+				if err := p.checkECMAUnicodeLoneBracket(ch); err != nil {
+					return nil, err
+				}
 				p.moveRight(1)
 			}
 		} else {
@@ -541,6 +704,9 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 				ch = p.rightChar(0)
 				if isSpecial(ch) && (ch != '{' || p.isTrueQuantifier()) {
 					break
+				}
+				if err := p.checkECMAUnicodeLoneBracket(ch); err != nil {
+					return nil, err
 				}
 				p.moveRight(1)
 			}
@@ -585,14 +751,20 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 			goto ContinueOuterScan
 
 		case '[':
-			cc, err := p.scanCharSet(p.useOptionI(), false)
+			cc, err := p.scanCharSet(p.useOptionI(), false, 0)
 			if err != nil {
 				return nil, err
 			}
-			p.addUnitSet(cc)
+			if p.useOptionI() && !p.useOptionE() {
+				// Already folded, so the node must not fold it again.
+				p.unit = newRegexNodeSet(NtSet, p.options&^IgnoreCase, cc)
+			} else {
+				p.addUnitSet(cc)
+			}
+			p.checkExtension(p.unit)
 
 		case '(':
-			if p.useRE2() && p.charsRight() >= 3 && p.rightChar(0) == '?' && p.rightChar(1) == 'P' && p.rightChar(2) == '=' {
+			if p.isPythonNamedBackref() {
 				n, err := p.scanPythonNamedBackref()
 				if err != nil {
 					return nil, err
@@ -608,6 +780,23 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 			} else if grouper == nil {
 				p.popKeepOptions()
 			} else {
+				// Only real groups leave an entry on the options stack.
+				// Bound the tree before any recursive reductions or analysis.
+				if len(p.optionsStack) > p.maxNestingDepth {
+					return nil, p.getErr(ErrNestingDepthExceeded, p.maxNestingDepth)
+				}
+				if p.duplicateNames && grouper.T == NtCapture {
+					name := p.capnamelist[grouper.M]
+					if name != "" {
+						if err := p.checkCapturePath(name, path); err != nil {
+							return nil, err
+						}
+					}
+				}
+				if p.duplicateNames {
+					nextGroup++
+					path = append(path, captureAlternative{group: nextGroup})
+				}
 				p.pushGroup()
 				p.startGroup(grouper)
 			}
@@ -615,6 +804,9 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 			continue
 
 		case '|':
+			if p.duplicateNames {
+				path[len(path)-1].branch++
+			}
 			p.addAlternate()
 			goto ContinueOuterScan
 
@@ -630,6 +822,9 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 				return nil, err
 			}
 			p.popOptions()
+			if p.duplicateNames {
+				path = path[:len(path)-1]
+			}
 
 			if p.unit == nil {
 				goto ContinueOuterScan
@@ -702,6 +897,10 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 			goto ContinueOuterScan
 		}
 
+		if p.useOptionE() && p.unit != nil && !p.isECMAQuantifiable(p.unit) {
+			return nil, p.getErr(ErrQuantifiedAssertion)
+		}
+
 		ch = p.moveRightGetChar()
 
 		// Handle quantifiers
@@ -770,6 +969,10 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 				return nil, p.getErr(ErrInvalidRepeatSize)
 			}
 
+			if p.options&ungreedy != 0 && !possessive {
+				lazy = !lazy
+			}
+
 			p.addConcatenate3(lazy, possessive, min, max)
 		}
 
@@ -787,8 +990,31 @@ BreakOuterScan:
 		return nil, err
 	}
 
+	if p.keepNestedLoops && p.hasExtension {
+		p.unit.mergeNestedLoops()
+	}
 	return p.unit.finalOptimize(), nil
 
+}
+
+// checkExtension notes if the target engine of RE2 or ECMAScript mode doesn't support n. It's called
+// for every group, escape, class and possessive quantifier, and any node not listed counts as unsupported.
+// Inline options, comments and other ways to write a character or class don't count.
+func (p *parser) checkExtension(n *RegexNode) {
+	supported := false
+	switch n.T {
+	case NtGroup, NtOne, NtECMABoundary, NtNonECMABoundary, NtASCIIBoundary, NtNonASCIIBoundary:
+		supported = true
+	case NtSet:
+		supported = n.Set.sub == nil
+	case NtCapture:
+		supported = n.N == -1 // not a balancing group
+	case NtBeginning, NtEnd: // \A and \z, not ^ and $
+		supported = !p.useOptionE()
+	case NtPosLook, NtNegLook, NtRef, NtConcatenate: // a reference to a duplicate name is a concatenation
+		supported = p.useOptionE()
+	}
+	p.hasExtension = p.hasExtension || !supported
 }
 
 /*
@@ -819,6 +1045,12 @@ func (p *parser) scanReplacement() (*RegexNode, error) {
 				n, err := p.scanDollar()
 				if err != nil {
 					return nil, err
+				}
+				if n.T == NtConcatenate {
+					for _, child := range n.Children {
+						p.concatenation.addChild(child)
+					}
+					continue
 				}
 				p.addUnitNode(n)
 			}
@@ -903,7 +1135,7 @@ func (p *parser) scanDollar() (*RegexNode, error) {
 
 		if p.charsRight() > 0 && p.moveRightGetChar() == '}' {
 			if p.isCaptureName(capname) {
-				return newRegexNodeM(NtRef, p.options, p.captureSlotFromName(capname)), nil
+				return p.namedReference(capname), nil
 			}
 		}
 	} else if !angled {
@@ -944,6 +1176,26 @@ func (p *parser) isGroupNameStartChar(ch rune) bool {
 	return IsWordChar(ch)
 }
 
+func (p *parser) isPythonNamedBackref() bool {
+	return p.useRE2() && p.charsRight() >= 3 && p.rightChar(0) == '?' && p.rightChar(1) == 'P' && p.rightChar(2) == '='
+}
+
+// A conditional can refer to a capture declared later in the pattern.
+// Check the syntax here and leave name resolution to scanGroupOpen.
+func (p *parser) mayBeConditionalReference() bool {
+	if p.charsRight() == 0 || !IsWordChar(p.rightChar(0)) {
+		return false
+	}
+	pos := p.textpos()
+	defer p.textto(pos)
+	if ch := p.rightChar(0); ch >= '0' && ch <= '9' {
+		_, _ = p.scanDecimal()
+	} else {
+		_, _ = p.scanCapname()
+	}
+	return p.charsRight() > 0 && p.rightChar(0) == ')'
+}
+
 func (p *parser) scanPythonNamedBackref() (*RegexNode, error) {
 	p.moveRight(3)
 	if p.charsRight() == 0 {
@@ -968,7 +1220,7 @@ func (p *parser) scanPythonNamedBackref() (*RegexNode, error) {
 		return nil, p.getErr(ErrUndefinedNameRef, capname)
 	}
 
-	return newRegexNodeM(NtRef, p.options, p.captureSlotFromName(capname)), nil
+	return p.namedReference(capname), nil
 }
 
 // scanGroupOpen scans chars following a '(' (not counting the '('), and returns
@@ -1068,7 +1320,11 @@ func (p *parser) scanGroupOpen() (*RegexNode, error) {
 					}
 
 					if p.isCaptureName(capname) {
-						capnum = p.captureSlotFromName(capname)
+						if p.useOptionE() {
+							capnum = p.autocap
+						} else {
+							capnum = p.captureSlotFromName(capname)
+						}
 					}
 
 					// check if we have bogus character after the name
@@ -1221,7 +1477,11 @@ func (p *parser) scanGroupOpen() (*RegexNode, error) {
 					}
 
 					if p.isCaptureName(capname) {
-						capnum = p.captureSlotFromName(capname)
+						if p.useOptionE() {
+							capnum = p.autocap
+						} else {
+							capnum = p.captureSlotFromName(capname)
+						}
 					}
 
 					// check if we have bogus character after the name
@@ -1250,8 +1510,9 @@ func (p *parser) scanGroupOpen() (*RegexNode, error) {
 			p.moveLeft()
 
 			nt = NtGroup
-			// disallow options in the children of a testgroup node
-			if p.group.T != NtExprCond {
+			// disallow options in the condition of a testgroup node, but allow
+			// them in its branches, which come after the condition is added
+			if p.group.T != NtExprCond || len(p.group.Children) > 0 {
 				p.scanOptions()
 			}
 			if p.charsRight() == 0 {
@@ -1276,6 +1537,20 @@ BreakRecognize:
 	// break Recognize comes here
 
 	return nil, p.getErr(ErrUnrecognizedGrouping, string(p.pattern[start:p.textpos()]))
+}
+
+// re2WordNode returns the node for \w or \W in RE2 mode.
+func (p *parser) re2WordNode(negate bool) *RegexNode {
+	if !p.useOptionI() {
+		if negate {
+			return newRegexNodeSet(NtSet, p.options, NotECMAWordClass())
+		}
+		return newRegexNodeSet(NtSet, p.options, ECMAWordClass())
+	}
+	// Already folded, so the node must not fold it again.
+	set := &CharSet{}
+	set.addRE2FoldedWord(negate)
+	return newRegexNodeSet(NtSet, p.options&^IgnoreCase, set)
 }
 
 // scans backslash specials and basics
@@ -1317,21 +1592,34 @@ func (p *parser) scanBackslash(scanOnly bool) (*RegexNode, error) {
 		}
 		return newRegexNode(NtGrapheme, p.options), nil
 
-	case 'b', 'B', 'A', 'G', 'Z', 'z':
+	case 'A', 'G', 'Z', 'z':
+		if p.useOptionE() && !p.useOptionU() {
+			return p.scanBasicBackslash(scanOnly)
+		}
+		p.moveRight(1)
+		return newRegexNode(p.typeFromCode(ch), p.options), nil
+
+	case 'b', 'B':
 		p.moveRight(1)
 		return newRegexNode(p.typeFromCode(ch), p.options), nil
 
 	case 'w':
 		p.moveRight(1)
-		if p.useOptionE() || p.useRE2() {
-			return newRegexNodeSet(NtSet, p.options, ECMAWordClass()), nil
+		if p.useOptionE() {
+			return newRegexNodeSet(NtSet, p.options, ecmaWordClass(p.options, false)), nil
+		}
+		if p.useRE2() {
+			return p.re2WordNode(false), nil
 		}
 		return newRegexNodeSet(NtSet, p.options, WordClass()), nil
 
 	case 'W':
 		p.moveRight(1)
-		if p.useOptionE() || p.useRE2() {
-			return newRegexNodeSet(NtSet, p.options, NotECMAWordClass()), nil
+		if p.useOptionE() {
+			return newRegexNodeSet(NtSet, p.options, ecmaWordClass(p.options, true)), nil
+		}
+		if p.useRE2() {
+			return p.re2WordNode(true), nil
 		}
 		return newRegexNodeSet(NtSet, p.options, NotWordClass()), nil
 
@@ -1374,15 +1662,12 @@ func (p *parser) scanBackslash(scanOnly bool) (*RegexNode, error) {
 		}
 
 		p.moveRight(1)
-		prop, err := p.parseProperty()
+		prop, negate, err := p.parseProperty()
 		if err != nil {
 			return nil, err
 		}
 		cc := &CharSet{}
-		cc.addCategory(prop, (ch != 'p'), p.useOptionI())
-		if p.useOptionI() {
-			cc.addLowercase()
-		}
+		p.addProperty(cc, prop, (ch != 'p') != negate, p.useOptionI())
 
 		return newRegexNodeSet(NtSet, p.options, cc), nil
 
@@ -1539,7 +1824,7 @@ func (p *parser) scanBasicBackslash(scanOnly bool) (*RegexNode, error) {
 			}
 
 			if p.isCaptureName(capname) {
-				return newRegexNodeM(NtRef, p.options, p.captureSlotFromName(capname)), nil
+				return p.namedReference(capname), nil
 			}
 			return nil, p.getErr(ErrUndefinedNameRef, capname)
 		} else {
@@ -1552,7 +1837,7 @@ func (p *parser) scanBasicBackslash(scanOnly bool) (*RegexNode, error) {
 	// Not backreference: must be char code
 
 	p.textto(backpos)
-	ch, err := p.scanCharEscape()
+	ch, err := p.scanCharEscape(false)
 	if err != nil {
 		return nil, err
 	}
@@ -1561,15 +1846,35 @@ func (p *parser) scanBasicBackslash(scanOnly bool) (*RegexNode, error) {
 		return nil, nil
 	}
 
-	if p.useOptionI() {
-		ch = unicode.ToLower(ch)
-	}
-
 	return newRegexNodeCh(NtOne, p.options, ch), nil
 }
 
-// Scans X for \p{X} or \P{X}
-func (p *parser) parseProperty() (string, error) {
+// isECMAUnicodeIdentityEscape reports whether \ch is accepted as an identity
+// escape in an ECMAScript Unicode pattern. ECMA-262 allows a SyntaxCharacter
+// or '/' (https://tc39.es/ecma262/#prod-IdentityEscape).
+func isECMAUnicodeIdentityEscape(ch rune) bool {
+	switch ch {
+	case '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/':
+		return true
+	}
+	return false
+}
+
+// checkECMAUnicodeLoneBracket returns an error if ch, about to be scanned as
+// a literal, is a ']', '{' or '}' that ECMAScript Unicode patterns reject.
+// Annex B lets other modes match them literally, but with the Unicode flag
+// they must be escaped and '{' may only start a complete quantifier
+// (https://tc39.es/ecma262/#prod-PatternCharacter).
+func (p *parser) checkECMAUnicodeLoneBracket(ch rune) error {
+	if (ch == ']' || ch == '{' || ch == '}') && p.useOptionE() && p.useOptionU() {
+		return p.getErr(ErrLoneBracket, ch)
+	}
+	return nil
+}
+
+// Scans X for \p{X} or \P{X}. negate reports a leading ^ in the braces, as in
+// RE2 and PCRE: \p{^X} is \P{X} and \P{^X} is \p{X}.
+func (p *parser) parseProperty() (name string, negate bool, err error) {
 	// RE2 and PCRE supports \pX syntax (no {} and only 1 letter unicode cats supported)
 	// since this is purely additive syntax it's not behind a flag
 	if p.charsRight() >= 1 && p.rightChar(0) != '{' && (!p.useOptionE() || !p.useOptionU()) {
@@ -1577,17 +1882,22 @@ func (p *parser) parseProperty() (string, error) {
 		// check if it's a valid cat
 		canonical, ok := canonicalUnicodeCatName(ch)
 		if !ok {
-			return "", p.getErr(ErrUnknownSlashP, ch)
+			return "", false, p.getErr(ErrUnknownSlashP, ch)
 		}
-		return canonical, nil
+		return canonical, false, nil
 	}
 
 	if p.charsRight() < 3 {
-		return "", p.getErr(ErrIncompleteSlashP)
+		return "", false, p.getErr(ErrIncompleteSlashP)
 	}
 	ch := p.moveRightGetChar()
 	if ch != '{' {
-		return "", p.getErr(ErrMalformedSlashP)
+		return "", false, p.getErr(ErrMalformedSlashP)
+	}
+
+	if !p.useOptionE() && p.rightChar(0) == '^' {
+		p.moveRight(1)
+		negate = true
 	}
 
 	startpos := p.textpos()
@@ -1601,28 +1911,40 @@ func (p *parser) parseProperty() (string, error) {
 	capname := string(p.pattern[startpos:p.textpos()])
 
 	if p.charsRight() == 0 || p.moveRightGetChar() != '}' {
-		return "", p.getErr(ErrIncompleteSlashP)
+		return "", false, p.getErr(ErrIncompleteSlashP)
 	}
 
-	canonical, ok := canonicalUnicodeCatName(capname)
+	resolve := canonicalUnicodeCatName
+	if p.useOptionE() && p.useOptionU() {
+		resolve = canonicalECMAProperty
+	}
+	canonical, ok := resolve(capname)
 	if !ok {
-		return "", p.getErr(ErrUnknownSlashP, capname)
+		return "", false, p.getErr(ErrUnknownSlashP, capname)
 	}
 
-	return canonical, nil
+	return canonical, negate, nil
 }
 
 // Returns ReNode type for zero-length assertions with a \ code.
 func (p *parser) typeFromCode(ch rune) NodeType {
 	switch ch {
 	case 'b':
+		// ECMAScript wins when both options are set, as for \w.
 		if p.useOptionE() {
 			return NtECMABoundary
+		}
+		// RE2 boundaries are always ASCII, even with IgnoreCase and Unicode.
+		if p.useRE2() {
+			return NtASCIIBoundary
 		}
 		return NtBoundary
 	case 'B':
 		if p.useOptionE() {
 			return NtNonECMABoundary
+		}
+		if p.useRE2() {
+			return NtNonASCIIBoundary
 		}
 		return NtNonboundary
 	case 'A':
@@ -1705,13 +2027,19 @@ func (p *parser) scanECMACapname() (string, error) {
 			escaped = true
 			p.moveRight(1)
 			if p.charsRight() > 0 && p.rightChar(0) == '{' {
-				if !p.useOptionU() {
-					return "", p.getErr(ErrInvalidECMAGroupName)
-				}
 				p.moveRight(1)
 				ch, err = p.scanHexUntilBrace()
 			} else {
 				ch, err = p.scanHex(4)
+				if err == nil && ch >= 0xD800 && ch <= 0xDBFF && p.charsRight() >= 6 && p.rightChar(0) == '\\' && p.rightChar(1) == 'u' {
+					pos := p.textpos()
+					p.moveRight(2)
+					if lo, err := p.scanHex(4); err == nil && lo >= 0xDC00 && lo <= 0xDFFF {
+						ch = utf16.DecodeRune(ch, lo)
+					} else {
+						p.textto(pos)
+					}
+				}
 			}
 			if err != nil {
 				return "", err
@@ -1766,18 +2094,40 @@ func (p *parser) scanCapname() (string, error) {
 	return p.scanWord(), nil
 }
 
+// The capture prescan defers syntax errors other than nesting to the full parse.
+func (p *parser) skipCharSet() error {
+	_, err := p.scanCharSet(false, true, 0)
+	if e, ok := err.(*Error); ok && e.Code == ErrNestingDepthExceeded {
+		return err
+	}
+	return nil
+}
+
 // Scans contents of [] (not including []'s), and converts to a set.
-func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
+func (p *parser) scanCharSet(caseInsensitive, scanOnly bool, depth int) (*CharSet, error) {
+StartClass:
+	if depth > p.maxNestingDepth && !(scanOnly && p.deferNestingCheck) {
+		return nil, p.getErr(ErrNestingDepthExceeded, p.maxNestingDepth)
+	}
 	var ch rune
 	chPrev := '\x00'
+	var classPrev rune // ECMAScript range's left class escape, or zero for a character.
 	inRange := false
 	firstChar := true
 	closed := false
 	var quoted []rune
 
 	var cc *CharSet
+	// In RE2 mode with IgnoreCase the members are folded here, and \w, \W and
+	// [:word:] go into folded, which is already folded and must not be folded
+	// again. That includes the complements, whose case-folded members would
+	// otherwise bring back s, k, U+017F and U+212A.
+	var folded *CharSet
 	if !scanOnly {
 		cc = &CharSet{}
+		if caseInsensitive && p.useRE2() && !p.useOptionE() {
+			folded = &CharSet{}
+		}
 	}
 
 	if p.charsRight() > 0 && p.rightChar(0) == '^' {
@@ -1789,6 +2139,7 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 
 	for ; p.charsRight() > 0 || len(quoted) > 0; firstChar = false {
 		fTranslatedChar := false
+		var classEscape rune
 		for {
 			if len(quoted) > 0 {
 				ch = quoted[0]
@@ -1814,6 +2165,9 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 			if fTranslatedChar {
 				// A quoted closing bracket is an ordinary class member.
 			} else if !firstChar {
+				if scanOnly && depth > 0 {
+					goto EndSubtraction
+				}
 				closed = true
 				break
 			} else if p.useOptionE() {
@@ -1822,97 +2176,79 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 				}
 				closed = true
 				break
+			} else if scanOnly && depth > 0 && p.charsRight() > 0 && p.rightChar(0) != ']' {
+				// A lone literal ] leaves only closing brackets, which
+				// cannot affect capture numbering or group depth.
+				p.deferNestingCheck = true
 			}
 
 		} else if ch == '\\' && !fTranslatedChar && p.charsRight() > 0 {
 			switch ch = p.moveRightGetChar(); ch {
-			case 'D', 'd':
+			case 'D', 'd', 'S', 's', 'W', 'w':
 				if !scanOnly {
-					if inRange {
-						if !p.useOptionE() {
-							return nil, p.getErr(ErrBadClassInCharRange, ch)
-						}
-						cc.addChar(chPrev)
-						cc.addChar('-')
-						inRange = false
+					if inRange && !p.useOptionE() {
+						return nil, p.getErr(ErrBadClassInCharRange, ch)
 					}
-					cc.addDigit(p.useOptionE() || p.useRE2(), ch == 'D')
-				}
-				continue
-
-			case 'S', 's':
-				if !scanOnly {
-					if inRange {
-						if !p.useOptionE() {
-							return nil, p.getErr(ErrBadClassInCharRange, ch)
-						}
-						cc.addChar(chPrev)
-						cc.addChar('-')
-						inRange = false
-					}
-					cc.addSpace(p.useOptionE(), p.useRE2(), ch == 'S')
-				}
-				continue
-
-			case 'W', 'w':
-				if !scanOnly {
-					if inRange {
-						if !p.useOptionE() {
-							return nil, p.getErr(ErrBadClassInCharRange, ch)
-						}
-						cc.addChar(chPrev)
-						cc.addChar('-')
-						inRange = false
-					}
-
-					cc.addWord(p.useOptionE() || p.useRE2(), ch == 'W')
-				}
-				continue
-
-			case 'p', 'P':
-				if p.useOptionE() && !p.useOptionU() && ch == 'P' && inRange {
-					return nil, p.getErr(ErrShorthandClassInCharRange, string(ch))
-				}
-				if p.useOptionE() && !p.useOptionU() && ch == 'p' {
-					if !scanOnly {
-						if inRange {
-							if chPrev > ch {
-								return nil, p.getErr(ErrReversedCharRange, chPrev, ch)
-							}
-							cc.addRange(chPrev, ch)
-							inRange = false
-						} else if p.charsRight() >= 2 && p.rightChar(0) == '-' && p.rightChar(1) != ']' {
-							cc.addChar('-')
-							p.moveRight(1)
-							chLast := p.moveRightGetChar()
-							if ch > chLast {
-								return nil, p.getErr(ErrReversedCharRange, ch, chLast)
-							}
-							cc.addRange(ch, chLast)
+					switch ch {
+					case 'D', 'd':
+						cc.addDigit(p.useOptionE() || p.useRE2(), ch == 'D')
+					case 'S', 's':
+						cc.addSpace(p.useOptionE(), p.useRE2(), ch == 'S')
+					case 'W', 'w':
+						if p.useOptionE() {
+							cc.addRanges(ecmaWordClass(p.options, ch == 'W').ranges)
+						} else if folded != nil {
+							folded.addRE2FoldedWord(ch == 'W')
 						} else {
-							cc.addChar(ch)
+							cc.addWord(p.useRE2(), ch == 'W')
 						}
 					}
+				}
+				if !p.useOptionE() {
 					continue
 				}
+				// Class escapes participate in ECMAScript's range grammar just
+				// like character atoms. Their sets have already been added.
+				classEscape = ch
+
+			case 'p', 'P':
+				if p.useOptionE() && !p.useOptionU() {
+					// Identity escapes use ordinary class-member and range handling.
+					fTranslatedChar = true
+					break
+				}
 				if !scanOnly {
-					prop, err := p.parseProperty()
+					prop, negate, err := p.parseProperty()
 					if err != nil {
 						return nil, err
 					}
 					if inRange {
 						return nil, p.getErr(ErrShorthandClassInCharRange, string(ch))
 					}
-					cc.addCategory(prop, (ch != 'p'), caseInsensitive)
+					p.addProperty(cc, prop, (ch != 'p') != negate, caseInsensitive)
 				} else {
-					if _, err := p.parseProperty(); err != nil {
+					if _, _, err := p.parseProperty(); err != nil {
+						if depth > 0 {
+							goto EndSubtraction
+						}
 						return nil, err
 					}
+				}
+				if p.useOptionE() && p.useOptionU() && p.charsRight() >= 2 && p.rightChar(0) == '-' && p.rightChar(1) != ']' {
+					// A property escape denotes a set, so it cannot start a range.
+					// https://tc39.es/ecma262/#sec-patterns-static-semantics-early-errors
+					return nil, p.getErr(ErrShorthandClassInCharRange, string(ch))
 				}
 
 				continue
 
 			case '-':
+				if p.useOptionE() {
+					// An escaped hyphen is a character atom, including at either
+					// endpoint of a range; only an unescaped hyphen separates them.
+					fTranslatedChar = true
+					break
+				}
 				if !scanOnly {
 					cc.addRange(ch, ch)
 				}
@@ -1921,13 +2257,16 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 			default:
 				p.moveLeft()
 				var err error
-				ch, err = p.scanCharEscape() // non-literal character
+				ch, err = p.scanCharEscape(true) // non-literal character
 				if err != nil {
+					if scanOnly && depth > 0 {
+						goto EndSubtraction
+					}
 					return nil, err
 				}
 				fTranslatedChar = true
 			}
-		} else if ch == '[' && !fTranslatedChar {
+		} else if ch == '[' && !fTranslatedChar && !p.useOptionE() {
 			// This is code for Posix style properties - [:Ll:] or [:IsTibetan:].
 			// It currently doesn't do anything other than skip the whole thing!
 			if p.charsRight() > 0 && p.rightChar(0) == ':' && !inRange {
@@ -1941,31 +2280,72 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 				}
 
 				nm := p.scanWord() // snag the name
-				if !scanOnly && p.useRE2() {
+				// without the closing :] the [ is an ordinary member, as in [^[:]
+				named := p.charsRight() >= 2 && p.rightChar(0) == ':' && p.rightChar(1) == ']'
+				if named && !scanOnly && p.useRE2() {
 					// look up the name since these are valid for RE2
 					// add the group based on the name
-					if ok := cc.addNamedASCII(nm, negate); !ok {
+					if folded != nil && nm == "word" {
+						folded.addRE2FoldedWord(negate)
+					} else if folded != nil && negate && nm != "digit" && nm != "space" {
+						// Fold the positive class, then complement it.
+						var positive CharSet
+						if !positive.addNamedASCII(nm, false) {
+							return nil, p.getErr(ErrInvalidCharRange)
+						}
+						positive.addCaseEquivalences(RE2 | IgnoreCase)
+						folded.addRanges(appendECMAComplement(nil, positive.ranges))
+					} else if ok := cc.addNamedASCII(nm, negate); !ok {
 						return nil, p.getErr(ErrInvalidCharRange)
 					}
 				}
-				if p.charsRight() < 2 || p.moveRightGetChar() != ':' || p.moveRightGetChar() != ']' {
+				if !named {
+					if !scanOnly && p.useRE2() && p.textpos() <= p.lastNameEnd {
+						// closed later on, so this is a name that does not exist
+						return nil, p.getErr(ErrInvalidCharRange)
+					}
 					p.textto(savePos)
-				} else if p.useRE2() {
-					// move on
-					continue
+				} else {
+					p.moveRight(2)
+					if p.useRE2() {
+						// move on
+						continue
+					}
 				}
 			}
 		}
 
 		if inRange {
 			inRange = false
-			if !scanOnly {
-				if ch == '[' && !fTranslatedChar && !firstChar {
+			subtract := ch == '[' && !fTranslatedChar && !firstChar && !p.useOptionE() && !p.isRE2NamedClass(0)
+			if scanOnly {
+				if subtract && !p.deferNestingCheck {
+					depth++
+					goto StartClass
+				}
+			} else {
+				if classPrev != 0 || classEscape != 0 {
+					// Annex B's CharacterRangeOrUnion consumes both endpoints,
+					// even when a class escape turns the range into a union.
+					if p.useOptionU() {
+						if classPrev != 0 {
+							return nil, p.getErr(ErrBadClassInCharRange, classPrev)
+						}
+						return nil, p.getErr(ErrBadClassInCharRange, classEscape)
+					}
+					if classPrev == 0 {
+						cc.addChar(chPrev)
+					}
+					if classEscape == 0 {
+						cc.addChar(ch)
+					}
+					cc.addChar('-')
+				} else if subtract {
 					// We thought we were in a range, but we're actually starting a subtraction.
 					// In that case, we'll add chPrev to our char class, skip the opening [, and
 					// scan the new character class recursively.
 					cc.addChar(chPrev)
-					sub, err := p.scanCharSet(caseInsensitive, false)
+					sub, err := p.scanCharSet(caseInsensitive, false, depth+1)
 					if err != nil {
 						return nil, err
 					}
@@ -1985,14 +2365,15 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 		} else if p.charsRight() >= 2 && p.rightChar(0) == '-' && p.rightChar(1) != ']' {
 			// this could be the start of a range
 			chPrev = ch
+			classPrev = classEscape
 			inRange = true
 			p.moveRight(1)
-		} else if p.charsRight() >= 1 && ch == '-' && !fTranslatedChar && p.rightChar(0) == '[' && !firstChar {
+		} else if p.charsRight() >= 1 && ch == '-' && !fTranslatedChar && p.rightChar(0) == '[' && !firstChar && !p.useOptionE() && !p.isRE2NamedClass(1) {
 			// we aren't in a range, and now there is a subtraction.  Usually this happens
 			// only when a subtraction follows a range, like [a-z-[b]]
 			if !scanOnly {
 				p.moveRight(1)
-				sub, err := p.scanCharSet(caseInsensitive, false)
+				sub, err := p.scanCharSet(caseInsensitive, false, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -2003,24 +2384,58 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 				}
 			} else {
 				p.moveRight(1)
-				_, _ = p.scanCharSet(caseInsensitive, true)
+				depth++
+				goto StartClass
 			}
 		} else {
-			if !scanOnly {
+			if !scanOnly && classEscape == 0 {
 				cc.addRange(ch, ch)
 			}
 		}
+		continue
+
+	EndSubtraction:
+		// Subtraction comes last, so the prescan can resume the enclosing
+		// class without a recursive call. As before, a malformed escape
+		// ends the inner scan and the full parse handles any syntax error.
+		depth--
+		inRange = false
 	}
 
 	if !closed {
 		return nil, p.getErr(ErrUnterminatedBracket)
 	}
 
-	if !scanOnly && caseInsensitive {
-		cc.addLowercase()
+	if !scanOnly && caseInsensitive && !p.useOptionE() {
+		// Only simple case folding is used, as in Go. What is subtracted has
+		// already been folded by its own call. Folding is skipped if the
+		// result will hold every rune that has a fold anyway.
+		if folded == nil || len(folded.ranges) == 0 || !coversFoldWindow(cc.ranges, folded.ranges) {
+			cc.addCaseEquivalences(p.options)
+		}
+		if folded != nil {
+			cc.addRanges(folded.ranges)
+		}
 	}
 
 	return cc, nil
+}
+
+// isRE2NamedClass reports whether the text i characters to the right is the
+// rest of a named class like [:alpha:] after its opening bracket, in RE2 mode.
+// As in Go, a hyphen before such a class doesn't start a subtraction.
+func (p *parser) isRE2NamedClass(i int) bool {
+	if !p.useRE2() || i >= p.charsRight() || p.rightChar(i) != ':' {
+		return false
+	}
+	i++
+	if i < p.charsRight() && p.rightChar(i) == '^' {
+		i++
+	}
+	for i < p.charsRight() && IsWordChar(p.rightChar(i)) {
+		i++
+	}
+	return i+1 < p.charsRight() && p.rightChar(i) == ':' && p.rightChar(i+1) == ']'
 }
 
 // Scans any number of decimal digits (pegs value at 2^31-1 if too large)
@@ -2064,6 +2479,9 @@ func (p *parser) scanOptions() {
 			off = false
 		default:
 			option := optionFromCode(ch)
+			if ch == 'U' && p.useRE2() && !p.useOptionE() {
+				option = ungreedy
+			}
 			if option == 0 || isOnlyTopOption(option) {
 				return
 			}
@@ -2078,9 +2496,18 @@ func (p *parser) scanOptions() {
 }
 
 // Scans \ code for escape codes that map to single unicode chars.
-func (p *parser) scanCharEscape() (r rune, err error) {
+func (p *parser) scanCharEscape(inClass bool) (r rune, err error) {
 
 	ch := p.moveRightGetChar()
+
+	if ch >= '0' && ch <= '9' && p.useOptionE() && p.useOptionU() {
+		// Unicode mode has no legacy octal or decimal identity escapes;
+		// only \0 not followed by a digit remains.
+		if ch == '0' && (p.charsRight() == 0 || p.rightChar(0) < '0' || p.rightChar(0) > '9') {
+			return 0, nil
+		}
+		return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
+	}
 
 	if ch >= '0' && ch <= '7' {
 		p.moveLeft()
@@ -2091,29 +2518,57 @@ func (p *parser) scanCharEscape() (r rune, err error) {
 
 	switch ch {
 	case 'x':
-		// support for \x{HEX} syntax from Perl and PCRE
-		if p.charsRight() > 0 && p.rightChar(0) == '{' {
-			if p.useOptionE() {
-				return ch, nil
-			}
+		// support for \x{HEX} syntax from Perl and PCRE; ECMAScript has no
+		// braced form, so there \x{ falls through to a failed two-digit scan
+		if p.charsRight() > 0 && p.rightChar(0) == '{' && !p.useOptionE() {
 			p.moveRight(1)
 			return p.scanHexUntilBrace()
+		} else if p.useOptionE() && !p.useOptionU() && !p.hasHexDigits(2) {
+			// Annex B: \x without two hex digits is a literal 'x'. Check
+			// before scanning so this valid case doesn't allocate an error.
+			return ch, nil
 		} else {
 			r, err = p.scanHex(2)
 		}
 	case 'u':
-		// ECMAscript suppot \u{HEX} only if `u` is also set
+		// ECMAscript support \u{HEX} only if `u` is also set
 		if p.useOptionE() && p.useOptionU() && p.charsRight() > 0 && p.rightChar(0) == '{' {
 			p.moveRight(1)
 			return p.scanHexUntilBrace()
 		} else {
 			r, err = p.scanHex(4)
+			if err == nil && p.useOptionE() && p.useOptionU() && r >= 0xD800 && r <= 0xDBFF &&
+				p.charsRight() >= 6 && p.rightChar(0) == '\\' && p.rightChar(1) == 'u' {
+				// Only adjacent four-hex escapes combine. Restore the cursor
+				// for a non-low or malformed follower so it is parsed normally,
+				// including its own early error, on the next scan.
+				pos := p.textpos()
+				p.moveRight(2)
+				low, pairErr := p.scanHex(4)
+				if pairErr == nil && low >= 0xDC00 && low <= 0xDFFF {
+					r = utf16.DecodeRune(r, low)
+				} else {
+					p.textto(pos)
+				}
+			}
 		}
 	case 'a':
+		if p.useOptionE() {
+			if p.useOptionU() {
+				return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
+			}
+			return ch, nil
+		}
 		return '\u0007', nil
 	case 'b':
 		return '\b', nil
 	case 'e':
+		if p.useOptionE() {
+			if p.useOptionU() {
+				return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
+			}
+			return ch, nil
+		}
 		return '\u001B', nil
 	case 'f':
 		return '\f', nil
@@ -2126,18 +2581,59 @@ func (p *parser) scanCharEscape() (r rune, err error) {
 	case 'v':
 		return '\u000B', nil
 	case 'c':
+		if p.useOptionE() {
+			return p.scanECMAControl(inClass)
+		}
 		r, err = p.scanControl()
 	default:
+		if p.useOptionE() && !p.useOptionU() && ch == 'k' && len(p.namedCaptures) > 0 {
+			return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
+		}
 		if !p.useOptionE() && !p.useRE2() && IsWordChar(ch) {
+			return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
+		}
+		if p.useOptionE() && p.useOptionU() && !isECMAUnicodeIdentityEscape(ch) {
+			// Annex B's IdentityEscape does not apply with the Unicode flag:
+			// only syntax characters and '/' can be escaped. An escaped '-'
+			// inside a class is handled by the class scanner.
 			return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
 		}
 		return ch, nil
 	}
-	if err != nil && p.useOptionE() {
+	// Annex B's fallback to a literal character applies only without the
+	// Unicode flag; in Unicode mode escape errors are early errors.
+	if err != nil && p.useOptionE() && !p.useOptionU() {
 		p.textto(pos)
 		return ch, nil
 	}
 	return
+}
+
+// scanECMAControl implements Annex B's control escapes.
+func (p *parser) scanECMAControl(inClass bool) (rune, error) {
+	if p.useOptionU() {
+		// Unicode mode requires a control letter; Annex B's leniency
+		// (digits and '_' inside classes) does not apply.
+		if p.charsRight() == 0 {
+			return 0, p.getErr(ErrMissingControl)
+		}
+		c := p.rightChar(0)
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return 0, p.getErr(ErrUnrecognizedControl)
+		}
+	}
+	if p.charsRight() > 0 {
+		ch := p.rightChar(0)
+		if ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' ||
+			inClass && (ch >= '0' && ch <= '9' || ch == '_') {
+			p.moveRight(1)
+			return ch % 32, nil
+		}
+	}
+	// Only the backslash is an atom; c and its following syntax are scanned
+	// normally, including in the capture prescan.
+	p.moveLeft()
+	return '\\', nil
 }
 
 // Grabs and converts an ascii control character
@@ -2200,6 +2696,20 @@ func (p *parser) scanHexUntilBrace() (rune, error) {
 }
 
 // Scans exactly c hex digits (c=2 for \xFF, c=4 for \uFFFF)
+// hasHexDigits reports whether the next c characters are hex digits,
+// without moving the cursor.
+func (p *parser) hasHexDigits(c int) bool {
+	if p.charsRight() < c {
+		return false
+	}
+	for i := 0; i < c; i++ {
+		if hexDigit(p.rightChar(i)) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *parser) scanHex(c int) (rune, error) {
 
 	i := 0
@@ -2404,11 +2914,18 @@ func (p *parser) addConcatenate() {
 
 // Finish the current quantifiable (when a quantifier is found)
 func (p *parser) addConcatenate3(lazy, possessive bool, min, max int) {
+	if p.useOptionE() {
+		p.unit = p.resetQuantifiedCaptures(p.unit)
+	}
 	node := p.unit.makeQuantifier(lazy, min, max)
+	if p.keepNestedLoops {
+		node.keepNestedLoop()
+	}
 	if possessive {
 		atomic := newRegexNode(NtAtomic, p.options)
 		atomic.addChild(node)
 		node = atomic
+		p.checkExtension(node)
 	}
 	p.concatenation.addChild(node)
 	p.unit = nil
@@ -2468,6 +2985,7 @@ func (p *parser) addUnitSet(set *CharSet) {
 
 // Sets the current unit to a subtree
 func (p *parser) addUnitNode(node *RegexNode) {
+	p.checkExtension(node)
 	p.unit = node
 }
 
@@ -2575,6 +3093,7 @@ func (p *parser) emptyStack() bool {
 
 // Start a new round for the parser state (in response to an open paren or string start)
 func (p *parser) startGroup(openGroup *RegexNode) {
+	p.checkExtension(openGroup)
 	p.group = openGroup
 	p.alternation = newRegexNode(NtAlternate, p.options)
 	p.concatenation = newRegexNode(NtConcatenate, p.options)
@@ -2631,6 +3150,17 @@ func isStopperX(ch rune) bool {
 // Returns true for those characters that begin a quantifier.
 func isQuantifier(ch rune) bool {
 	return (ch <= '{' && _category[ch] >= Q)
+}
+
+// Returns false for assertions, which cannot be quantified in ECMAScript except for lookaheads without the Unicode option.
+func (p *parser) isECMAQuantifiable(n *RegexNode) bool {
+	switch n.T {
+	case NtBol, NtEol, NtBeginning, NtEndZ, NtEnd, NtBoundary, NtNonboundary, NtECMABoundary, NtASCIIBoundary, NtNonECMABoundary, NtNonASCIIBoundary:
+		return false
+	case NtPosLook, NtNegLook:
+		return n.Options&RightToLeft == 0 && !p.useOptionU()
+	}
+	return true
 }
 
 func (p *parser) isTrueQuantifier() bool {

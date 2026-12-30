@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 
+	"github.com/dlclark/regexp2/v2/helpers"
 	"github.com/dlclark/regexp2/v2/syntax"
 )
 
@@ -24,6 +25,15 @@ type MatchEvaluator func(Match) string
 func writeRunes(buf *bytes.Buffer, text []rune, start, end int) {
 	for i := start; i < end; i++ {
 		buf.WriteRune(text[i])
+	}
+}
+
+func writeInputSpan(buf *bytes.Buffer, input string, d *decodedInput, start, end int) {
+	// Equal byte/rune lengths can include invalid UTF-8, which must be re-encoded.
+	if d.ascii {
+		buf.WriteString(input[start:end])
+	} else {
+		writeRunes(buf, d.runes, start, end)
 	}
 }
 
@@ -67,7 +77,7 @@ func replace(regex *Regexp, data *syntax.ReplacerData, evaluator MatchEvaluator,
 		return "", errors.New("count too small")
 	}
 	if count == 0 {
-		return "", nil
+		return input, nil
 	}
 
 	if evaluator == nil {
@@ -158,11 +168,21 @@ func replaceRunnerLTR(regex *Regexp, data *syntax.ReplacerData, input string, st
 	if startAt > len(input) {
 		return "", errors.New("startAt must be less than the length of the input string")
 	}
+	// Short inputs are cheaper to decode directly. For longer inputs, validate
+	// startAt before rejecting a miss. Keep the original scan start: anchors
+	// and replacement rules may need context before the candidate.
+	if len(input) >= helpers.ASCIISearchMin {
+		if _, ok, err := regex.findStringMatchStart(input, startAt); err != nil {
+			return "", err
+		} else if !ok {
+			return input, nil
+		}
+	}
 
 	runner := regex.getRunner()
-	d := decodeInput(input, startAt, 0, regex.optimizations.MaxCachedRuneBufferLength, false)
+	d := decodeInput(input, startAt, 0, regex.optimizations.MaxCachedRuneBufferLength)
 	text := d.runes
-	textInfo := newStringMatchText(input, text)
+	textInfo := runner.stringMatchText(input, text, 0, 0)
 	defer func() {
 		regex.putRunner(runner)
 		d.release()
@@ -175,7 +195,7 @@ func replaceRunnerLTR(regex *Regexp, data *syntax.ReplacerData, input string, st
 		runeStart = 0
 	}
 
-	m, err := runner.scan(text, textInfo, runeStart, -1, true, regex.MatchTimeout)
+	m, err := runner.scan(text, textInfo, runeStart, runeStart, -1, scanCaptures, regex.MatchTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -196,24 +216,24 @@ func replaceRunnerLTR(regex *Regexp, data *syntax.ReplacerData, input string, st
 
 		local := m.runeSliceIndex()
 		if local != prevat {
-			writeRunes(buf, text, prevat, local)
+			writeInputSpan(buf, input, &d, prevat, local)
 		}
 		prevat = local + m.RuneLength
-		replacementImpl(data, buf, m)
+		replacementImpl(data, buf, m, input, &d)
 
 		count--
 		if count == 0 {
 			break
 		}
 
-		m, err = runner.scan(text, textInfo, m.textpos, m.RuneLength, true, regex.MatchTimeout)
+		m, err = runner.scan(text, textInfo, m.textpos, m.textpos, m.RuneLength, scanCaptures, regex.MatchTimeout)
 		if err != nil {
 			return "", err
 		}
 	}
 
 	if prevat < len(text) {
-		writeRunes(buf, text, prevat, len(text))
+		writeInputSpan(buf, input, &d, prevat, len(text))
 	}
 	return buf.String(), nil
 }
@@ -224,9 +244,9 @@ func replaceRunnerRTL(regex *Regexp, data *syntax.ReplacerData, input string, st
 	}
 
 	runner := regex.getRunner()
-	d := decodeInput(input, startAt, 0, regex.optimizations.MaxCachedRuneBufferLength, false)
+	d := decodeInput(input, startAt, 0, regex.optimizations.MaxCachedRuneBufferLength)
 	text := d.runes
-	textInfo := newStringMatchText(input, text)
+	textInfo := runner.stringMatchText(input, text, 0, 0)
 	defer func() {
 		regex.putRunner(runner)
 		d.release()
@@ -239,7 +259,7 @@ func replaceRunnerRTL(regex *Regexp, data *syntax.ReplacerData, input string, st
 		runeStart = len(text)
 	}
 
-	m, err := runner.scan(text, textInfo, runeStart, -1, true, regex.MatchTimeout)
+	m, err := runner.scan(text, textInfo, runeStart, runeStart, -1, scanCaptures, regex.MatchTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -262,24 +282,29 @@ func replaceRunnerRTL(regex *Regexp, data *syntax.ReplacerData, input string, st
 
 		local := m.runeSliceIndex()
 		if local+m.RuneLength != prevat {
-			al = append(al, string(text[local+m.RuneLength:prevat]))
+			// As in writeInputSpan, only ASCII permits copying original bytes.
+			if d.ascii {
+				al = append(al, input[local+m.RuneLength:prevat])
+			} else {
+				al = append(al, string(text[local+m.RuneLength:prevat]))
+			}
 		}
 		prevat = local
-		replacementImplRTL(data, &al, m)
+		replacementImplRTL(data, &al, m, input, &d)
 
 		count--
 		if count == 0 {
 			break
 		}
 
-		m, err = runner.scan(text, textInfo, m.textpos, m.RuneLength, true, regex.MatchTimeout)
+		m, err = runner.scan(text, textInfo, m.textpos, m.textpos, m.RuneLength, scanCaptures, regex.MatchTimeout)
 		if err != nil {
 			return "", err
 		}
 	}
 
 	if prevat > 0 {
-		writeRunes(buf, text, 0, prevat)
+		writeInputSpan(buf, input, &d, 0, prevat)
 	}
 	for i := len(al) - 1; i >= 0; i-- {
 		buf.WriteString(al[i])
@@ -289,63 +314,52 @@ func replaceRunnerRTL(regex *Regexp, data *syntax.ReplacerData, input string, st
 
 // Given a Match, emits into the StringBuilder the evaluated
 // substitution pattern.
-func replacementImpl(data *syntax.ReplacerData, buf *bytes.Buffer, m *Match) {
+func replacementImpl(data *syntax.ReplacerData, buf *bytes.Buffer, m *Match, input string, d *decodedInput) {
 	for _, r := range data.Rules {
 
 		if r >= 0 { // string lookup
 			buf.WriteString(data.Strings[r])
 		} else if r < -replaceSpecials { // group lookup
-			m.groupValueAppendToBuf(-replaceSpecials-1-r, buf)
+			m.groupValueAppendToBuf(-replaceSpecials-1-r, buf, input, d)
 		} else {
 			switch -replaceSpecials - 1 - r { // special insertion patterns
 			case replaceLeftPortion:
-				end := m.runeSliceIndex()
-				for i := 0; i < end; i++ {
-					buf.WriteRune(m.text.runes[i])
-				}
+				writeInputSpan(buf, input, d, 0, m.runeSliceIndex())
 			case replaceRightPortion:
-				for i := m.runeSliceIndex() + m.RuneLength; i < len(m.text.runes); i++ {
-					buf.WriteRune(m.text.runes[i])
-				}
+				writeInputSpan(buf, input, d, m.runeSliceIndex()+m.RuneLength, len(d.runes))
 			case replaceLastGroup:
-				m.groupValueAppendToBuf(m.GroupCount()-1, buf)
+				m.groupValueAppendToBuf(m.GroupCount()-1, buf, input, d)
 			case replaceWholeString:
-				for i := 0; i < len(m.text.runes); i++ {
-					buf.WriteRune(m.text.runes[i])
-				}
+				writeInputSpan(buf, input, d, 0, len(d.runes))
 			}
 		}
 	}
 }
 
-func replacementImplRTL(data *syntax.ReplacerData, al *[]string, m *Match) {
+func replacementImplRTL(data *syntax.ReplacerData, al *[]string, m *Match, input string, d *decodedInput) {
 	l := *al
 	buf := &bytes.Buffer{}
 
-	for _, r := range data.Rules {
+	// The caller reverses the complete segment list, so emit each
+	// replacement's fragments in reverse order as well.
+	for i := len(data.Rules) - 1; i >= 0; i-- {
+		r := data.Rules[i]
 		buf.Reset()
 		if r >= 0 { // string lookup
 			l = append(l, data.Strings[r])
 		} else if r < -replaceSpecials { // group lookup
-			m.groupValueAppendToBuf(-replaceSpecials-1-r, buf)
+			m.groupValueAppendToBuf(-replaceSpecials-1-r, buf, input, d)
 			l = append(l, buf.String())
 		} else {
 			switch -replaceSpecials - 1 - r { // special insertion patterns
 			case replaceLeftPortion:
-				end := m.runeSliceIndex()
-				for i := 0; i < end; i++ {
-					buf.WriteRune(m.text.runes[i])
-				}
+				writeInputSpan(buf, input, d, 0, m.runeSliceIndex())
 			case replaceRightPortion:
-				for i := m.runeSliceIndex() + m.RuneLength; i < len(m.text.runes); i++ {
-					buf.WriteRune(m.text.runes[i])
-				}
+				writeInputSpan(buf, input, d, m.runeSliceIndex()+m.RuneLength, len(d.runes))
 			case replaceLastGroup:
-				m.groupValueAppendToBuf(m.GroupCount()-1, buf)
+				m.groupValueAppendToBuf(m.GroupCount()-1, buf, input, d)
 			case replaceWholeString:
-				for i := 0; i < len(m.text.runes); i++ {
-					buf.WriteRune(m.text.runes[i])
-				}
+				writeInputSpan(buf, input, d, 0, len(d.runes))
 			}
 			l = append(l, buf.String())
 		}

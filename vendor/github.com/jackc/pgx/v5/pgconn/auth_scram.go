@@ -3,7 +3,8 @@
 // Resources:
 //   https://tools.ietf.org/html/rfc5802
 //   https://tools.ietf.org/html/rfc5929
-//   https://tools.ietf.org/html/rfc8265
+//   https://tools.ietf.org/html/rfc3454
+//   https://tools.ietf.org/html/rfc4013
 //   https://www.postgresql.org/docs/current/sasl-authentication.html
 //
 // Inspiration drawn from other implementations:
@@ -28,9 +29,12 @@ import (
 	"hash"
 	"slices"
 	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgproto3"
-	"golang.org/x/text/secure/precis"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -39,24 +43,31 @@ const (
 	scramSHA256PlusName = "SCRAM-SHA-256-PLUS"
 )
 
-// Perform SCRAM authentication.
-func (c *PgConn) scramAuth(serverAuthMechanisms []string) error {
-	sc, err := newScramClient(serverAuthMechanisms, c.config.Password)
+// Perform SCRAM authentication and report whether the completed exchange used
+// channel binding. A mechanism selection alone is not proof of authentication;
+// the server signature must be verified before returning channelBound=true.
+func (c *PgConn) scramAuth(serverAuthMechanisms []string) (channelBound bool, err error) {
+	sc, err := newScramClient(serverAuthMechanisms, c.runtime.Password)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	serverHasPlus := slices.Contains(sc.serverAuthMechanisms, scramSHA256PlusName)
-	if c.config.ChannelBinding == "require" && !serverHasPlus {
-		return errors.New("channel binding required but server does not support SCRAM-SHA-256-PLUS")
+	if c.runtime.ChannelBinding == "require" && !serverHasPlus {
+		return false, errors.New("channel binding required but server does not support SCRAM-SHA-256-PLUS")
 	}
 
 	// If we have a TLS connection and channel binding is not disabled, attempt to
 	// extract the server certificate hash for tls-server-end-point channel binding.
-	if tlsConn, ok := c.conn.(*tls.Conn); ok && c.config.ChannelBinding != "disable" {
+	tlsConn, hasTLS := c.conn.(*tls.Conn)
+	if !hasTLS && c.config == nil {
+		tlsConn = c.negotiatedTLS
+		hasTLS = tlsConn != nil
+	}
+	if hasTLS && c.runtime.ChannelBinding != "disable" {
 		certHash, err := getTLSCertificateHash(tlsConn)
-		if err != nil && c.config.ChannelBinding == "require" {
-			return fmt.Errorf("channel binding required but failed to get server certificate hash: %w", err)
+		if err != nil && c.runtime.ChannelBinding == "require" {
+			return false, fmt.Errorf("channel binding required but failed to get server certificate hash: %w", err)
 		}
 
 		// Upgrade to SCRAM-SHA-256-PLUS if we have binding data and the server supports it.
@@ -68,8 +79,8 @@ func (c *PgConn) scramAuth(serverAuthMechanisms []string) error {
 		sc.hasTLS = true
 	}
 
-	if c.config.ChannelBinding == "require" && sc.channelBindingData == nil {
-		return errors.New("channel binding required but channel binding data is not available")
+	if c.runtime.ChannelBinding == "require" && sc.channelBindingData == nil {
+		return false, errors.New("channel binding required but channel binding data is not available")
 	}
 
 	// Send client-first-message in a SASLInitialResponse
@@ -80,17 +91,17 @@ func (c *PgConn) scramAuth(serverAuthMechanisms []string) error {
 	c.frontend.Send(saslInitialResponse)
 	err = c.flushWithPotentialWriteReadDeadlock()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Receive server-first-message payload in an AuthenticationSASLContinue.
 	saslContinue, err := c.rxSASLContinue()
 	if err != nil {
-		return err
+		return false, err
 	}
 	err = sc.recvServerFirstMessage(saslContinue.Data)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Send client-final-message in a SASLResponse
@@ -100,15 +111,18 @@ func (c *PgConn) scramAuth(serverAuthMechanisms []string) error {
 	c.frontend.Send(saslResponse)
 	err = c.flushWithPotentialWriteReadDeadlock()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Receive server-final-message payload in an AuthenticationSASLFinal.
 	saslFinal, err := c.rxSASLFinal()
 	if err != nil {
-		return err
+		return false, err
 	}
-	return sc.recvServerFinalMessage(saslFinal.Data)
+	if err := sc.recvServerFinalMessage(saslFinal.Data); err != nil {
+		return false, err
+	}
+	return sc.authMechanism == scramSHA256PlusName, nil
 }
 
 func (c *PgConn) rxSASLContinue() (*pgproto3.AuthenticationSASLContinue, error) {
@@ -192,16 +206,10 @@ func newScramClient(serverAuthMechanisms []string, password string) (*scramClien
 		return nil, errors.New("server does not support SCRAM-SHA-256")
 	}
 
-	// precis.OpaqueString is equivalent to SASLprep for password.
-	var err error
-	sc.password, err = precis.OpaqueString.String(password)
-	if err != nil {
-		// PostgreSQL allows passwords invalid according to SCRAM / SASLprep.
-		sc.password = password
-	}
+	sc.password = normalizeScramPassword(password)
 
 	buf := make([]byte, clientNonceLen)
-	_, err = rand.Read(buf)
+	_, err := rand.Read(buf)
 	if err != nil {
 		return nil, err
 	}
@@ -209,6 +217,78 @@ func newScramClient(serverAuthMechanisms []string, password string) (*scramClien
 	base64.RawStdEncoding.Encode(sc.clientNonce, buf)
 
 	return sc, nil
+}
+
+// normalizeScramPassword prepares a password with SASLprep (RFC 4013) exactly
+// as PostgreSQL's pg_saslprep does. The server and libpq both use pg_saslprep
+// to compute the SCRAM secret, so any difference here fails authentication.
+//
+// pg_saslprep departs from RFC 4013 in two ways that must be matched. It checks
+// for prohibited, unassigned and bidirectional characters before normalizing
+// rather than after. And when preparation fails, PostgreSQL and libpq do not
+// reject the password but use it unchanged, so this does too.
+//
+// The RFC 3454 tables are fixed at Unicode 3.2, independent of the Go
+// toolchain. NFKC is not: PostgreSQL normalizes with its release's Unicode
+// tables and pgx with x/text's. Only code points assigned in Unicode 3.2 reach
+// it, and Unicode's normalization stability policy, in force since Unicode 4.1,
+// keeps their normalization the same in every version either side uses.
+//
+// x/text also applies the Stream-Safe Text Format: it inserts U+034F COMBINING
+// GRAPHEME JOINER after 30 consecutive non-starters, which PostgreSQL does not,
+// and normalizes the run on each side of it separately. Removing the inserted
+// U+034F matches PostgreSQL unless the run needs reordering or composition
+// across that point, which a password is unlikely to need.
+func normalizeScramPassword(password string) string {
+	isASCII := true
+	for i := 0; i < len(password); i++ {
+		if password[i] >= utf8.RuneSelf {
+			isASCII = false
+			break
+		}
+	}
+	if isASCII || !utf8.ValidString(password) {
+		return password
+	}
+
+	// Map: non-ASCII spaces become U+0020, and table B.1 characters are removed.
+	mapped := make([]rune, 0, len(password))
+	for _, r := range password {
+		switch {
+		case unicode.Is(saslprepNonASCIISpace, r):
+			mapped = append(mapped, ' ')
+		case unicode.Is(saslprepMappedToNothing, r):
+		default:
+			mapped = append(mapped, r)
+		}
+	}
+	if len(mapped) == 0 {
+		return password
+	}
+
+	// Prohibit and check bidi, on the mapped string as pg_saslprep does.
+	hasRandALCat := false
+	for _, r := range mapped {
+		if unicode.Is(saslprepProhibited, r) || unicode.Is(saslprepUnassigned, r) {
+			return password
+		}
+		if unicode.Is(saslprepRandALCat, r) {
+			hasRandALCat = true
+		}
+	}
+	if hasRandALCat {
+		if !unicode.Is(saslprepRandALCat, mapped[0]) || !unicode.Is(saslprepRandALCat, mapped[len(mapped)-1]) {
+			return password
+		}
+		for _, r := range mapped {
+			if unicode.Is(saslprepLCat, r) {
+				return password
+			}
+		}
+	}
+
+	// Mapping removed any U+034F, as it is in table B.1, so x/text inserted it.
+	return strings.ReplaceAll(norm.NFKC.String(string(mapped)), "\u034f", "")
 }
 
 func (sc *scramClient) clientFirstMessage() []byte {
