@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1914,6 +1916,41 @@ func TestStore_RemoteURL(t *testing.T) {
 		assert.Contains(t, err.Error(), other)
 	})
 
+	t.Run("url that does not parse fails without printing it", func(t *testing.T) {
+		_, err := New(Config{Path: filepath.Join(t.TempDir(), ".history"), URL: "https://bob:secret1@example.com:port/r.git"})
+		require.ErrorContains(t, err, "invalid git remote url")
+		assert.NotContains(t, err.Error(), "secret1")
+	})
+
+	t.Run("errors hide the password of the url", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer ts.Close()
+		withPassword := func(passwd string) string {
+			return strings.Replace(ts.URL, "http://", "http://bob:"+passwd+"@", 1) + "/r.git"
+		}
+
+		_, err := New(Config{Path: filepath.Join(t.TempDir(), ".history"), URL: withPassword("secret1")})
+		require.ErrorContains(t, err, "failed to clone")
+		assert.NotContains(t, err.Error(), "secret1")
+
+		path := filepath.Join(t.TempDir(), ".history")
+		st, err := New(Config{Path: path})
+		require.NoError(t, err)
+		_, err = st.repo.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{withPassword("secret1")}})
+		require.NoError(t, err)
+
+		_, err = New(Config{Path: path, URL: withPassword("secret2")})
+		require.ErrorContains(t, err, "points to")
+		assert.NotContains(t, err.Error(), "secret1")
+		assert.NotContains(t, err.Error(), "secret2")
+
+		_, err = New(Config{Path: path, URL: withPassword("secret1"), Branch: "prod"})
+		require.ErrorContains(t, err, "has no branch")
+		assert.NotContains(t, err.Error(), "secret1")
+	})
+
 	t.Run("remote with an extra push url fails", func(t *testing.T) {
 		// go-git pushes to the last url of a remote, so a remote whose first url matched could send history elsewhere
 		bare := seedRemote(t, map[string]string{"k": "v"})
@@ -1985,6 +2022,22 @@ func TestStore_RemoteURL(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, all, "k2")
 	})
+}
+
+func TestStore_RedactURL(t *testing.T) {
+	tests := []struct{ name, url, want string }{
+		{name: "https with password", url: "https://bob:secret@example.com/r.git", want: "https://bob:xxxxx@example.com/r.git"},
+		{name: "https without credentials", url: "https://example.com/r.git", want: "https://example.com/r.git"},
+		{name: "ssh url", url: "ssh://git@example.com/r.git", want: "ssh://git@example.com/r.git"},
+		{name: "scp-style ssh", url: "git@example.com:user/r.git", want: "git@example.com:user/r.git"},
+		{name: "local path", url: "/srv/git/r.git", want: "/srv/git/r.git"},
+		{name: "does not parse", url: "https://bob:sec%ret@example.com/r.git", want: "<invalid url>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, (&Store{}).redactURL(tt.url))
+		})
+	}
 }
 
 func TestStore_SSHUser(t *testing.T) {

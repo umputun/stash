@@ -83,24 +83,25 @@ func (c *Cached) GetWithFormat(ctx context.Context, key string) ([]byte, string,
 	return entry.value, entry.format, nil
 }
 
-// Set stores a write and invalidates the cache entry, returning the note stored.
+// Set stores a write and drops the cache entry, also on error: a write can reach the
+// database and still fail when its reply is lost.
 func (c *Cached) Set(ctx context.Context, key string, w Write) (created bool, notes string, err error) {
 	created, notes, err = c.store.Set(ctx, key, w)
+	c.cache.Delete(key)
 	if err != nil {
 		return false, "", fmt.Errorf("store set: %w", err)
 	}
-	c.cache.Invalidate(func(k string) bool { return k == key })
 	return created, notes, nil
 }
 
-// SetWithVersion stores a write with version check and invalidates the cache entry on success.
+// SetWithVersion stores a write with version check and drops the cache entry, also on error like Set.
 func (c *Cached) SetWithVersion(ctx context.Context, key string, w Write, expectedVersion time.Time) (string, error) {
 	notes, err := c.store.SetWithVersion(ctx, key, w, expectedVersion)
+	c.cache.Delete(key)
 	if err != nil {
 		// don't wrap - let caller check error type directly (ErrConflict, ConflictError, etc.)
 		return "", err //nolint:wrapcheck // intentionally pass through for error type checks
 	}
-	c.cache.Invalidate(func(k string) bool { return k == key })
 	return notes, nil
 }
 

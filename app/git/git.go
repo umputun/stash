@@ -138,6 +138,10 @@ func New(cfg Config) (*Store, error) {
 	if cfg.URL != "" && cfg.Remote == "" {
 		cfg.Remote = "origin"
 	}
+	// go-git parses the url again on each use, and the parse error prints it with its password
+	if _, err := url.Parse(cfg.URL); err != nil && strings.Contains(cfg.URL, "://") {
+		return nil, errors.New("invalid git remote url, not shown as it may hold a password")
+	}
 
 	s := &Store{cfg: cfg, decrypt: make(chan struct{}, maxConcurrentDecrypt)}
 	if err := s.initRepo(); err != nil {
@@ -185,7 +189,7 @@ func (s *Store) cloneRemote() error {
 		return s.ensureRemote()
 	}
 	if err != nil {
-		return fmt.Errorf("failed to clone branch %q from %s: %w", s.cfg.Branch, s.cfg.URL, err)
+		return fmt.Errorf("failed to clone branch %q from %s: %w", s.cfg.Branch, s.redactURL(s.cfg.URL), err)
 	}
 	s.repo = repo
 	return nil
@@ -206,7 +210,7 @@ func (s *Store) openRemoteCopy() error {
 	if _, refErr := s.repo.Reference(branchRef, true); refErr != nil {
 		// creating the branch from the local HEAD would graft unrelated history onto it
 		return fmt.Errorf("local repository %s has no branch %q; remove it to clone the branch from %s",
-			s.cfg.Path, s.cfg.Branch, s.cfg.URL)
+			s.cfg.Path, s.cfg.Branch, s.redactURL(s.cfg.URL))
 	}
 	if err := wt.Checkout(&git.CheckoutOptions{Branch: branchRef, Force: true}); err != nil {
 		return fmt.Errorf("failed to checkout branch %s: %w", s.cfg.Branch, err)
@@ -231,9 +235,26 @@ func (s *Store) ensureRemote() error {
 	}
 	// go-git fetches from the first url and pushes to the last, so only a single matching url is safe
 	if urls := rem.Config().URLs; len(urls) != 1 || urls[0] != s.cfg.URL {
-		return fmt.Errorf("remote %s points to %v, not %s", s.cfg.Remote, urls, s.cfg.URL)
+		redacted := make([]string, len(urls))
+		for i, u := range urls {
+			redacted[i] = s.redactURL(u)
+		}
+		return fmt.Errorf("remote %s points to %v, not %s", s.cfg.Remote, redacted, s.redactURL(s.cfg.URL))
 	}
 	return nil
+}
+
+// redactURL returns the remote URL for a message, with its password hidden.
+// Paths and scp-style SSH remotes (git@host:path) are not URLs and hold no password.
+func (s *Store) redactURL(remoteURL string) string {
+	if !strings.Contains(remoteURL, "://") {
+		return remoteURL
+	}
+	u, err := url.Parse(remoteURL)
+	if err != nil {
+		return "<invalid url>"
+	}
+	return u.Redacted()
 }
 
 // auth returns the SSH key auth for remoteURL, nil without a configured key (go-git then

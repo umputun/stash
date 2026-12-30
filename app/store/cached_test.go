@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -219,6 +220,49 @@ func TestCached_Close(t *testing.T) {
 		// underlying store should be closed - operations should fail
 		_, err = underlying.Get(t.Context(), "key1")
 		assert.Error(t, err) // should fail because DB is closed
+	})
+}
+
+func TestCached_FailedWriteDropsEntry(t *testing.T) {
+	// a write can reach the database and still return an error, when the reply is lost
+	setup := func(t *testing.T) (cached *Cached, failed context.Context) {
+		t.Helper()
+		underlying, err := New(t.TempDir() + "/test.db")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = underlying.Close() })
+		cached, err = NewCached(underlying, 100)
+		require.NoError(t, err)
+
+		_, _, err = cached.Set(t.Context(), "key1", Write{Value: []byte("old"), Format: "text"})
+		require.NoError(t, err)
+		_, err = cached.Get(t.Context(), "key1")
+		require.NoError(t, err)
+
+		_, _, err = underlying.Set(t.Context(), "key1", Write{Value: []byte("new"), Format: "text"})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		return cached, ctx
+	}
+
+	t.Run("set", func(t *testing.T) {
+		cached, failed := setup(t)
+		_, _, err := cached.Set(failed, "key1", Write{Value: []byte("new"), Format: "text"})
+		require.Error(t, err)
+		val, err := cached.Get(t.Context(), "key1")
+		require.NoError(t, err)
+		assert.Equal(t, "new", string(val))
+	})
+
+	t.Run("set with version", func(t *testing.T) {
+		cached, failed := setup(t)
+		info, err := cached.GetInfo(t.Context(), "key1")
+		require.NoError(t, err)
+		_, err = cached.SetWithVersion(failed, "key1", Write{Value: []byte("new"), Format: "text"}, info.UpdatedAt)
+		require.Error(t, err)
+		val, err := cached.Get(t.Context(), "key1")
+		require.NoError(t, err)
+		assert.Equal(t, "new", string(val))
 	})
 }
 
