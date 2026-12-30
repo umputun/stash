@@ -958,8 +958,13 @@ func TestRunRestore(t *testing.T) {
 	opts.Git.Branch = "master"
 	opts.RestoreCmd.Rev = headRef
 
+	buf := &bytes.Buffer{}
+	lgr.Setup(lgr.Out(buf), lgr.Err(buf))
+	defer lgr.Setup(lgr.Out(os.Stdout), lgr.Err(os.Stderr))
 	err = runRestore(t.Context())
 	require.NoError(t, err)
+	assert.Contains(t, buf.String(), gitPath)
+	assert.NotContains(t, buf.String(), dbPath, "a database url can hold a password")
 
 	// verify keys were restored to database
 	kvStore, err := store.New(dbPath)

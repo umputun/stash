@@ -278,7 +278,7 @@ func gitServiceOpts() git.ServiceOpts {
 
 func runRestore(ctx context.Context) error {
 	log.Printf("[INFO] restoring from revision %s", opts.RestoreCmd.Rev)
-	log.Printf("[INFO] git path: %s, db: %s", opts.Git.Path, opts.DB)
+	log.Printf("[INFO] git path: %s", opts.Git.Path)
 
 	// configure secrets encryption if key is provided
 	var storeOpts []store.Option

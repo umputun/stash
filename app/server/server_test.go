@@ -983,6 +983,26 @@ func TestServer_ProxyHeaders(t *testing.T) {
 	})
 }
 
+func TestServer_RateLimiterBelowOne(t *testing.T) {
+	st := &mocks.KVStoreMock{
+		ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },
+	}
+	srv, err := New(Deps{Store: st, Validator: validator.NewService()}, Config{
+		Address: ":8080", ReadTimeout: 5 * time.Second, Version: "test", RequestsPerSec: 0.5,
+	})
+	require.NoError(t, err)
+	routes := srv.routes()
+	codes := make([]int, 0, 2)
+	for range 2 {
+		req := httptest.NewRequest(http.MethodGet, "/ping", http.NoBody)
+		req.RemoteAddr = "203.0.113.5:1234"
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+		codes = append(codes, rec.Code)
+	}
+	assert.Equal(t, []int{http.StatusOK, http.StatusTooManyRequests}, codes)
+}
+
 func TestServer_LimitHelpers(t *testing.T) {
 	st := &mocks.KVStoreMock{
 		ListFunc: func(_ context.Context, _ enum.SecretsFilter) ([]store.KeyInfo, error) { return nil, nil },

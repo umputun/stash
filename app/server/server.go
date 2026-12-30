@@ -337,7 +337,6 @@ func (s *Server) loginConcurrency() int64 {
 func (s *Server) rateLimiter() func(http.Handler) http.Handler {
 	lmt := tollbooth.NewLimiter(s.requestsPerSec(), &limiter.ExpirableOptions{DefaultExpirationTTL: time.Hour})
 	lmt.SetIPLookup(limiter.IPLookup{Name: "RemoteAddr", IndexFromRight: 0}) // use RemoteAddr (RealIP middleware sets it)
-	lmt.SetBurst(int(s.requestsPerSec()))                                    // burst equals rate limit
 	return func(next http.Handler) http.Handler {
 		return tollbooth.LimitHandler(lmt, next)
 	}

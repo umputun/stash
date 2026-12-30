@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -170,6 +171,10 @@ func (s *Store) initRepo() error {
 // cloneRemote clones the configured branch from URL. An empty remote gets a fresh local
 // repository with the remote added, so the first push creates the branch.
 func (s *Store) cloneRemote() error {
+	// the parse error prints the url with its password
+	if _, err := transport.NewEndpoint(s.cfg.URL); err != nil {
+		return errors.New("invalid git remote url, not shown as it may hold a password")
+	}
 	auth, err := s.auth(s.cfg.URL)
 	if err != nil {
 		return err
@@ -185,7 +190,7 @@ func (s *Store) cloneRemote() error {
 		return s.ensureRemote()
 	}
 	if err != nil {
-		return fmt.Errorf("failed to clone branch %q from %s: %w", s.cfg.Branch, s.cfg.URL, err)
+		return fmt.Errorf("failed to clone branch %q from %s: %w", s.cfg.Branch, s.redactURL(s.cfg.URL), err)
 	}
 	s.repo = repo
 	return nil
@@ -206,7 +211,7 @@ func (s *Store) openRemoteCopy() error {
 	if _, refErr := s.repo.Reference(branchRef, true); refErr != nil {
 		// creating the branch from the local HEAD would graft unrelated history onto it
 		return fmt.Errorf("local repository %s has no branch %q; remove it to clone the branch from %s",
-			s.cfg.Path, s.cfg.Branch, s.cfg.URL)
+			s.cfg.Path, s.cfg.Branch, s.redactURL(s.cfg.URL))
 	}
 	if err := wt.Checkout(&git.CheckoutOptions{Branch: branchRef, Force: true}); err != nil {
 		return fmt.Errorf("failed to checkout branch %s: %w", s.cfg.Branch, err)
@@ -231,9 +236,24 @@ func (s *Store) ensureRemote() error {
 	}
 	// go-git fetches from the first url and pushes to the last, so only a single matching url is safe
 	if urls := rem.Config().URLs; len(urls) != 1 || urls[0] != s.cfg.URL {
-		return fmt.Errorf("remote %s points to %v, not %s", s.cfg.Remote, urls, s.cfg.URL)
+		redacted := make([]string, len(urls))
+		for i, u := range urls {
+			redacted[i] = s.redactURL(u)
+		}
+		return fmt.Errorf("remote %s points to %v, not %s", s.cfg.Remote, redacted, s.redactURL(s.cfg.URL))
 	}
 	return nil
+}
+
+// urlPassword matches up to the end of the password in a remote URL that does not parse or has no scheme.
+var urlPassword = regexp.MustCompile(`^(?:([^:/@]+://[^:/]*:)|([^:/@]+:)[^/]).*@`)
+
+// redactURL hides the password in a remote URL for messages.
+func (s *Store) redactURL(remoteURL string) string {
+	if u, err := url.Parse(remoteURL); err == nil && u.Host != "" {
+		return u.Redacted()
+	}
+	return urlPassword.ReplaceAllString(remoteURL, "${1}${2}xxxxx@")
 }
 
 // auth returns the SSH key auth for remoteURL, nil without a configured key (go-git then

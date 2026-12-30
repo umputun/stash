@@ -171,6 +171,8 @@ stash restore --rev=abc1234 --db=/path/to/stash.db --git.path=/data/.history
 | SQLite (memory) | `:memory:` |
 | PostgreSQL | `postgres://user:pass@host:5432/dbname?sslmode=disable` |
 
+With `sslmode=verify-ca` and no `sslrootcert`, the server certificate must also match the host in the URL. Set `sslrootcert` to the CA certificate file to check only the CA.
+
 ### Subpath Deployment
 
 To serve stash at a subpath (e.g., `example.com/stash`), use `--server.base-url`:
@@ -458,7 +460,7 @@ Some history can be lost. If a local commit fails during operation, push retries
 
 A lost database must be restored before starting stash. Started against an empty database, the sync commits the deletion of every key; earlier commits still hold the data, and `stash restore` brings it back. The secrets key must be kept outside the instance: secrets in git are encrypted with it, and stash refuses to start in this mode when the database holds secrets it cannot decrypt.
 
-SSH remotes (`git@host:repo.git` or `ssh://user@host/repo.git`) use `--git.ssh-key` for clone, pull and push; without it, the SSH agent is used. Specify the SSH user in the URL: with `--git.ssh-key` an omitted user defaults to `git`, while agent authentication uses the local username. Host keys are checked against `SSH_KNOWN_HOSTS`, `~/.ssh/known_hosts` or `/etc/ssh/ssh_known_hosts`, so a container needs one of them. Passphrase-protected private key files cannot be loaded with `--git.ssh-key`.
+SSH remotes (`git@host:repo.git` or `ssh://user@host/repo.git`) use `--git.ssh-key` for clone, pull and push; without it, the SSH agent is used. Specify the SSH user in the URL: with `--git.ssh-key` an omitted user defaults to `git`, while agent authentication uses the local username. Host keys are checked against `SSH_KNOWN_HOSTS`, `~/.ssh/known_hosts` or `/etc/ssh/ssh_known_hosts`, so a container needs one of them. Passphrase-protected private key files cannot be loaded with `--git.ssh-key`. DSA keys, and servers that offer only a DSA host key, are not supported.
 
 ### Restore from History
 
