@@ -1940,7 +1940,7 @@ func TestStore_RemoteURL(t *testing.T) {
 		}))
 		defer ts.Close()
 		withPassword := func(passwd string) string {
-			return strings.Replace(ts.URL, "http://", "http://bob:"+passwd+"@", 1) + "/r.git"
+			return strings.Replace(ts.URL, "http://", "http://bob@corp.com:"+passwd+"@", 1) + "/r.git"
 		}
 
 		_, err := New(Config{Path: filepath.Join(t.TempDir(), ".history"), URL: withPassword("secret1")})
@@ -2045,7 +2045,11 @@ func TestStore_RedactURL(t *testing.T) {
 		{name: "local path", url: "/srv/git/r.git", want: "/srv/git/r.git"},
 		{name: "port without credentials", url: "https://example.com:8443/r.git", want: "https://example.com:8443/r.git"},
 		{name: "does not parse", url: "https://bob:sec%ret@example.com/r.git", want: "https://bob:xxxxx@example.com/r.git"},
-		{name: "separators in password", url: "https://bob:1/2#3@4@example.com/r.git", want: "https://bob:xxxxx@example.com/r.git"},
+		{name: "separators in password", url: "https://bob:p/a#b@c@example.com/r.git", want: "https://bob:xxxxx@example.com/r.git"},
+		{name: "email as user", url: "https://bob@corp.com:secret@example.com/r.git", want: "https://bob%40corp.com:xxxxx@example.com/r.git"},
+		{name: "email as user, does not parse", url: "https://bob@corp.com:s%t@example.com/r.git", want: "https://bob@corp.com:xxxxx@example.com/r.git"},
+		{name: "port and at sign in path", url: "https://example.com:8443/team/r@v2.git", want: "https://example.com:8443/team/r@v2.git"},
+		{name: "scp-style ssh with at sign in path", url: "git@example.com:user/r@v2.git", want: "git@example.com:user/r@v2.git"},
 		{name: "missing scheme", url: "bob:secret@example.com/r.git", want: "bob:xxxxx@example.com/r.git"},
 	}
 	for _, tt := range tests {

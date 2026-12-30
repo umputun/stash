@@ -245,12 +245,14 @@ func (s *Store) ensureRemote() error {
 	return nil
 }
 
-// urlPassword matches a remote URL up to the end of its password, also when the scheme is missing
-// or the password has characters that break url parsing.
-var urlPassword = regexp.MustCompile(`^(?:([^:/@]+://[^:/@]*:)|([^:/@]+:)[^/]).*@`)
+// urlPassword matches up to the end of the password in a remote URL that does not parse or has no scheme.
+var urlPassword = regexp.MustCompile(`^(?:([^:/@]+://[^:/]*:)|([^:/@]+:)[^/]).*@`)
 
 // redactURL hides the password in a remote URL for messages.
 func (s *Store) redactURL(remoteURL string) string {
+	if u, err := url.Parse(remoteURL); err == nil && u.Host != "" {
+		return u.Redacted()
+	}
 	return urlPassword.ReplaceAllString(remoteURL, "${1}${2}xxxxx@")
 }
 
