@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.23.0] - 2027-01-01
+
+### Added
+- Free-text notes per key, edited in the web UI or through `GET` and `PUT /notes/{key}`, kept in git history and brought back by `restore` (#174)
+  - Notes are never encrypted, not even for secrets and zero-knowledge keys. `PUT /kv/{key}` leaves them unchanged
+
+### Changed
+- A request with both a known token and a session cookie is authorized, audited and attributed as the token (#181)
+- The audit log takes the key from the matched route, records the size of the written value, and keeps the entry when the client disconnects after a write (#180, #181)
+- PostgreSQL with `sslmode=verify-ca` and no `sslrootcert`: the server certificate must also match the host in the URL. Set `sslrootcert` to check only the CA (#189)
+- DSA keys, and git servers that offer only a DSA host key, are no longer supported (#189)
+- To read a key under `history/` or `subscribe/` without the Go client, send the slash after that first segment as `%2F`. A proxy in front of stash must pass `%2F` unchanged (#180)
+- Dependency updates across the Go, JavaScript, Java and Rust modules and the CI workflows
+
+### Fixed
+- A subscriber that stopped reading blocked every later write or delete of the keys it watched. It is disconnected when an event can't be written to it within 5 seconds, and has to subscribe again (#185)
+- `restore` cleared the database and then skipped zero-knowledge secrets with a broken envelope. It refuses such a revision before clearing (#178)
+- The Go client reached another key, or failed, for keys with `%`, `.` or `..` segments, or extra slashes, and for keys under `history/` and `subscribe/` (#180)
+- The Go client handles a base URL with repeated slashes or a non-ASCII path, and `New` returns an error for one it can't parse (#181)
+- Reading a key that ends in `/ping` returned `pong` instead of its value (#180)
+- The password of `--git.url` could appear in the log with a git error, and `restore` logged the database URL (#189, #190)
+- A write that reached the database but reported an error left the old value in the cache (#190)
+- `--limits.requests-per-sec` below 1 rejected every request (#190)
+
 ## [0.22.3] - 2026-12-05
 
 ### Fixed
